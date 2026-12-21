@@ -1,10 +1,10 @@
 /** Offline scheduling spike. Not a worker launcher, verifier, auth boundary, or merge service. */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export const stages = ['plan', 'implement', 'test', 'review', 'ci', 'authorize', 'merge'] as const;
 export type Stage = typeof stages[number];
-export type Status = 'queued' | 'leased' | 'done' | 'failed' | 'blocked';
+export type Status = 'queued' | 'leased' | 'done' | 'failed' | 'blocked' | 'cancelled';
 export type NodeSpec = { id: string; stage: Stage; dependencies?: string[]; maxAttempts?: number };
 export type Lease = { taskId: string; workerId: string; stage: Stage; fence: number; token: string; until: number };
 // In the spike these are synthetic references. Production must obtain proof from trusted actors,
@@ -31,20 +31,70 @@ export class ControlPlane {
   constructor(path: string, clock = Date.now) {
     this.clock = clock;
     this.db = new DatabaseSync(path);
-    this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS tasks (
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+    try { this.initializeSchema(); }
+    catch (error) { this.db.close(); throw error; }
+  }
+
+  private initializeSchema() {
+    const version = (this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version;
+    const hasTasks = Boolean(this.db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='tasks'").get());
+    if (version > 2) throw Error('database schema is newer than this controller');
+    if (version === 0 && hasTasks) throw Error('unversioned nonempty database is unsupported');
+    this.db.exec('PRAGMA foreign_keys=ON;');
+    if (version === 1) {
+      // Version 1 has no cancelled status in its CHECK constraint. Rebuild only the
+      // tasks table while foreign-key enforcement is paused, then validate every ref.
+      this.db.exec('PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;');
+      let transactionOpen=true;
+      try {
+        this.db.exec(`CREATE TABLE tasks_v2 (
+          id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
+            CHECK(status IN ('queued','leased','done','failed','blocked','cancelled')),
+          attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10),
+          fence INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_token TEXT, lease_until INTEGER,
+          evidence_ref TEXT, completed_by TEXT
+        );
+        INSERT INTO tasks_v2 SELECT id,stage,status,attempts,max_attempts,fence,worker_id,lease_token,lease_until,evidence_ref,completed_by FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v2 RENAME TO tasks;
+        CREATE INDEX task_queue ON tasks(status,stage,id);
+        CREATE TABLE IF NOT EXISTS submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
+        `);
+        const violations=this.db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length) throw Error('database migration produced foreign-key violations');
+        this.db.exec('PRAGMA user_version=2; COMMIT;');
+        transactionOpen=false;
+      } catch (error) {
+        if (transactionOpen) this.db.exec('ROLLBACK;');
+        throw error;
+      } finally {
+        this.db.exec('PRAGMA foreign_keys=ON;');
+      }
+      return;
+    }
+    if (version === 2) {
+      const violations=this.db.prepare('PRAGMA foreign_key_check').all();
+      if (violations.length) throw Error('database contains foreign-key violations');
+      return;
+    }
+    this.db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE tasks (
         id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
-          CHECK(status IN ('queued','leased','done','failed','blocked')),
+          CHECK(status IN ('queued','leased','done','failed','blocked','cancelled')),
         attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10),
         fence INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_token TEXT, lease_until INTEGER,
         evidence_ref TEXT, completed_by TEXT
       );
-      CREATE TABLE IF NOT EXISTS deps (task_id TEXT NOT NULL REFERENCES tasks(id),
+      CREATE TABLE deps (task_id TEXT NOT NULL REFERENCES tasks(id),
         depends_on TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,depends_on));
-      CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+      CREATE TABLE events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL,
         task_id TEXT NOT NULL REFERENCES tasks(id), event TEXT NOT NULL, fence INTEGER NOT NULL);
-      CREATE INDEX IF NOT EXISTS task_queue ON tasks(status,stage,id);
-      CREATE INDEX IF NOT EXISTS dep_reverse ON deps(depends_on);`);
+      CREATE TABLE submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
+      CREATE INDEX task_queue ON tasks(status,stage,id);
+      CREATE INDEX dep_reverse ON deps(depends_on);
+      PRAGMA user_version=2;
+      COMMIT;`);
   }
 
   close() { this.db.close(); }
@@ -62,7 +112,7 @@ export class ControlPlane {
   /** Atomic insertion of a fixed DAG. Dependencies may only refer to this submission.
    * A plan must be approved and compiled into a graph externally; arbitrary agent-created graphs are not trusted.
    */
-  submitGraph(nodes: NodeSpec[]) {
+  submitGraph(nodes: NodeSpec[], idempotencyKey?: string) {
     if (!Array.isArray(nodes) || nodes.length === 0 || nodes.length > 1000) throw Error('invalid graph size');
     const map = new Map<string, NodeSpec>();
     for (const n of nodes) {
@@ -86,12 +136,40 @@ export class ControlPlane {
       visiting.delete(id); visited.add(id);
     };
     for (const id of map.keys()) visit(id);
+    const normalized = nodes.map(n => ({ id:n.id, stage:n.stage,
+      dependencies:[...(n.dependencies ?? [])].sort(), maxAttempts:n.maxAttempts ?? 2 }));
+    const requestHash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+    const submissionKey = idempotencyKey === undefined ? undefined : key(idempotencyKey);
     this.tx(() => {
+      if (submissionKey) {
+        const previous = this.db.prepare('SELECT request_hash FROM submissions WHERE idempotency_key=?').get(submissionKey) as {request_hash:string} | undefined;
+        if (previous) {
+          if (previous.request_hash !== requestHash) throw Error('idempotency key reused with different graph');
+          return;
+        }
+        this.db.prepare('INSERT INTO submissions(idempotency_key,request_hash) VALUES(?,?)').run(submissionKey,requestHash);
+      }
       const insert = this.db.prepare('INSERT INTO tasks(id,stage,max_attempts) VALUES(?,?,?)');
       const dep = this.db.prepare('INSERT INTO deps(task_id,depends_on) VALUES(?,?)');
       const now = this.clock();
       for (const n of nodes) { insert.run(n.id,n.stage,n.maxAttempts ?? 2); this.event(n.id,'queued',0,now); }
       for (const n of nodes) for (const d of n.dependencies ?? []) dep.run(n.id,d);
+    });
+  }
+
+  /** Cancels controller work and invalidates its lease. A future worker broker must also
+   * signal the Pi process and reject brokered side effects before reporting cancellation settled.
+   */
+  cancel(taskId: string): Status {
+    key(taskId);
+    return this.tx(() => {
+      const row = this.db.prepare('SELECT status,fence FROM tasks WHERE id=?').get(taskId) as {status:Status;fence:number} | undefined;
+      if (!row) throw Error('unknown task');
+      if (row.status === 'done' || row.status === 'failed' || row.status === 'blocked' || row.status === 'cancelled') return row.status;
+      this.db.prepare("UPDATE tasks SET status='cancelled',worker_id=NULL,lease_token=NULL,lease_until=NULL WHERE id=?").run(taskId);
+      this.event(taskId,'cancelled',row.fence,this.clock());
+      this.reconcileLocked(this.clock());
+      return 'cancelled';
     });
   }
 
@@ -105,7 +183,7 @@ export class ControlPlane {
     // Propagate terminal upstream failures to a fixed point; no descendants may be scheduled.
     while (true) {
       const blocked = this.db.prepare(`SELECT DISTINCT t.id,t.fence FROM tasks t JOIN deps d ON d.task_id=t.id
-        JOIN tasks parent ON parent.id=d.depends_on WHERE t.status='queued' AND parent.status IN ('failed','blocked')`).all() as {id:string;fence:number}[];
+        JOIN tasks parent ON parent.id=d.depends_on WHERE t.status='queued' AND parent.status IN ('failed','blocked','cancelled')`).all() as {id:string;fence:number}[];
       if (!blocked.length) break;
       for (const row of blocked) { update.run('blocked',row.id); this.event(row.id,'dependency_blocked',row.fence,now); }
     }
