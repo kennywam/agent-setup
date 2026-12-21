@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ControlPlane, type NodeSpec } from '../src/control-plane.ts';
+import { DatabaseSync } from 'node:sqlite';
+import { ControlPlane, type Lease, type NodeSpec } from '../src/control-plane.ts';
 
 function setup(t: { after: (fn: () => void) => void }) {
   let time = 1000;
@@ -135,4 +136,44 @@ test('cancellation invalidates an active lease and blocks dependent work',t=>{
   assert.throws(()=>db.finish(lease,ok('late-result')),/stale/);
   assert.equal(db.claim('tester','test',100),null);
   assert.deepEqual(db.list().map(row=>row.status),['cancelled','blocked']);
+});
+
+test('v1 upgrade preserves tasks, active lease, dependencies and audit before cancellation',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'agent-setup-v1-upgrade-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'state.sqlite'); const token='legacy-lease-token';
+  const legacy=new DatabaseSync(file);
+  legacy.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE tasks (
+      id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
+        CHECK(status IN ('queued','leased','done','failed','blocked')),
+      attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10),
+      fence INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_token TEXT, lease_until INTEGER,
+      evidence_ref TEXT, completed_by TEXT
+    );
+    CREATE TABLE deps (task_id TEXT NOT NULL REFERENCES tasks(id), depends_on TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,depends_on));
+    CREATE TABLE events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id), event TEXT NOT NULL, fence INTEGER NOT NULL);
+    CREATE INDEX task_queue ON tasks(status,stage,id); CREATE INDEX dep_reverse ON deps(depends_on);
+    INSERT INTO tasks VALUES ('a','implement','leased',1,2,1,'worker','${token}',2000,NULL,NULL);
+    INSERT INTO tasks VALUES ('b','test','queued',0,2,0,NULL,NULL,NULL,NULL,NULL);
+    INSERT INTO deps VALUES ('b','a');
+    INSERT INTO events VALUES (1,1000,'a','queued',0);
+    INSERT INTO events VALUES (2,1000,'a','claimed',1);
+    PRAGMA user_version=1;`);
+  legacy.close();
+
+  const upgraded=new ControlPlane(file,()=>1100);
+  try {
+    const tasks=upgraded.list();
+    assert.deepEqual(tasks.map(row=>[row.id,row.status,row.fence,row.worker_id,row.lease_until]),[
+      ['a','leased',1,'worker',2000],['b','queued',0,null,null],
+    ]);
+    assert.deepEqual(upgraded.events().map(event=>event.event),['queued','claimed']);
+    assert.equal((upgraded as unknown as {db:DatabaseSync}).db.prepare('PRAGMA user_version').get()?.user_version,2);
+    const legacyLease: Lease={taskId:'a',workerId:'worker',stage:'implement',fence:1,token,until:2000};
+    assert.equal(upgraded.cancel('a'),'cancelled');
+    assert.equal(upgraded.list()[1].status,'blocked');
+    assert.throws(()=>upgraded.finish(legacyLease,ok('late')),/stale/);
+    assert.deepEqual(upgraded.events().map(event=>event.event),['queued','claimed','cancelled','dependency_blocked']);
+  } finally { upgraded.close(); }
 });

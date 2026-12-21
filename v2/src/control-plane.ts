@@ -31,24 +31,62 @@ export class ControlPlane {
   constructor(path: string, clock = Date.now) {
     this.clock = clock;
     this.db = new DatabaseSync(path);
-    const schemaVersion = this.db.prepare('PRAGMA user_version').get() as { user_version: number };
-    if (schemaVersion.user_version > 1) throw Error('database schema is newer than this controller');
-    this.db.exec(`PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
-      CREATE TABLE IF NOT EXISTS tasks (
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
+    this.initializeSchema();
+  }
+
+  private initializeSchema() {
+    const version = (this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version;
+    const hasTasks = Boolean(this.db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='tasks'").get());
+    if (version > 2) throw Error('database schema is newer than this controller');
+    if (version === 0 && hasTasks) throw Error('unversioned nonempty database is unsupported');
+    this.db.exec('PRAGMA foreign_keys=ON;');
+    if (version === 1) {
+      // Version 1 has no cancelled status in its CHECK constraint. Rebuild only the
+      // tasks table while foreign-key enforcement is paused, then validate every ref.
+      this.db.exec('PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;');
+      try {
+        this.db.exec(`CREATE TABLE tasks_v2 (
+          id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
+            CHECK(status IN ('queued','leased','done','failed','blocked','cancelled')),
+          attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10),
+          fence INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_token TEXT, lease_until INTEGER,
+          evidence_ref TEXT, completed_by TEXT
+        );
+        INSERT INTO tasks_v2 SELECT id,stage,status,attempts,max_attempts,fence,worker_id,lease_token,lease_until,evidence_ref,completed_by FROM tasks;
+        DROP TABLE tasks;
+        ALTER TABLE tasks_v2 RENAME TO tasks;
+        CREATE INDEX task_queue ON tasks(status,stage,id);
+        CREATE TABLE IF NOT EXISTS submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
+        PRAGMA user_version=2;
+        COMMIT;`);
+      } catch (error) {
+        this.db.exec('ROLLBACK; PRAGMA foreign_keys=ON;');
+        throw error;
+      }
+      this.db.exec('PRAGMA foreign_keys=ON;');
+      const violations = this.db.prepare('PRAGMA foreign_key_check').all();
+      if (violations.length) throw Error('database migration produced foreign-key violations');
+      return;
+    }
+    if (version === 2) return;
+    this.db.exec(`BEGIN IMMEDIATE;
+      CREATE TABLE tasks (
         id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
           CHECK(status IN ('queued','leased','done','failed','blocked','cancelled')),
         attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL CHECK(max_attempts BETWEEN 1 AND 10),
         fence INTEGER NOT NULL DEFAULT 0, worker_id TEXT, lease_token TEXT, lease_until INTEGER,
         evidence_ref TEXT, completed_by TEXT
       );
-      CREATE TABLE IF NOT EXISTS deps (task_id TEXT NOT NULL REFERENCES tasks(id),
+      CREATE TABLE deps (task_id TEXT NOT NULL REFERENCES tasks(id),
         depends_on TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,depends_on));
-      CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL,
+      CREATE TABLE events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL,
         task_id TEXT NOT NULL REFERENCES tasks(id), event TEXT NOT NULL, fence INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
-      CREATE INDEX IF NOT EXISTS task_queue ON tasks(status,stage,id);
-      CREATE INDEX IF NOT EXISTS dep_reverse ON deps(depends_on);`);
-    this.db.exec('PRAGMA user_version=1');
+      CREATE TABLE submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
+      CREATE INDEX task_queue ON tasks(status,stage,id);
+      CREATE INDEX dep_reverse ON deps(depends_on);
+      PRAGMA user_version=2;
+      COMMIT;`);
   }
 
   close() { this.db.close(); }
