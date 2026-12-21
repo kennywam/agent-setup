@@ -1,0 +1,34 @@
+name: Agent System
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gateway-doctor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests -p 'test_pi_gateway_doctor.py' -v
+      - run: python -m py_compile tools/pi_gateway_doctor.py
+
+  v2-controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.21.0'
+          cache: npm
+          cache-dependency-path: v2/package-lock.json
+      - run: npm ci
+        working-directory: v2
+      - run: npm run check
+        working-directory: v2

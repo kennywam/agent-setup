@@ -1,0 +1,86 @@
+# Agent System V2 — architecture decision and isolated control-plane experiment
+
+Status: **proposed; not a production migration**. The existing coordinator remains the owner of current work. No service installs, GitHub mutations from the runtime, live keys, Pi processes, project worktrees, or inference are used by this experiment. The separate Pi gateway doctor in [agent-setup PR #1](https://github.com/kennywam/agent-setup/pull/1) is still useful independently of this proposal. Reconcile local unpushed agent-setup and herdr-core work before an install or cutover.
+
+## Decision to test
+
+Separate the language-model decision plane from the deterministic execution control plane. The coordinator proposes plans, bounded contracts, dependencies and risk classifications; an authenticated operator/policy service admits them. An LLM must not own scheduling state, enforce budget or security policy, decide whether evidence is genuine, or hold production authority merely because of its role prompt.
+
+The Mac mini is the **one authoritative controller** initially. MacBook remains the operator endpoint and optional authenticated overflow executor. Do not attempt automatic leader failover in the first version: a disconnected Mini means no new assignments or privileged broker calls, not emergence of a second coordinator. A running execution may retain uncommitted work, but losing its lease revokes authorization for external mutations. An LLM coordinator outage does not invalidate already approved work graphs.
+
+### Architecture and responsibility
+
+| Component | Responsibility | Does not own |
+|---|---|---|
+| Operator / HC / Herdr | Observe, steer, approve exceptions, start/drain/pause | Task truth inferred from screen content |
+| Pi planner | Decompose requests; propose dependency graph and acceptance criteria | State commits, arbitrary privileged actions |
+| Controller | Admit typed task contracts, schedule/reconcile DAGs, maintain leases, enforce policies | Coding decisions |
+| Worker daemon (per host) | Authenticated execution identity, resources, sandbox, Pi RPC, heartbeat, cancellation | Merge permission |
+| Evidence broker | Fetch actual test/CI/review evidence, check candidate/base revisions, sign/record verification | Trusting worker completion claims |
+| Integration broker | Checked GitHub operations with least-privilege identity, idempotent external actions | Unconditional merges on agent advice |
+| LLMTrack | Virtual-key policy, explicit model routing, health, accounting | Automatic paid fallback, repository access authorization |
+
+Source of intent: GitHub Issues / approved human request and versioned workflow definition. Source of execution truth: controller DB on Mini; GitHub remains authoritative about PR HEAD, status checks, reviews, and merge state. Do not introduce a second writable task board that can diverge. Use HC as an operator view rather than screen scraping or keystroke inference. Pi RPC runs a subprocess with a pinned version; capture typed events, not terminal text. A Pi turn ending or a process exiting is not evidence of task completion.
+
+## Research-derived alternatives: prove before adopting
+
+Run the actual bake-off on a disposable synthetic repository, never Mintfa. No provider credentials or private source in community tooling until reviewed. Static docs establish feature claims but are not evidence of successful live integration.
+
+| Candidate | Why evaluate | What must be demonstrated |
+|---|---|---|
+| [Pi Herdsman](https://github.com/boadij/pi-herdsman) | Closest fit: Pi, Herdr, nested delegation, durable branch assignments, cross-machine supervision | Current HC/Herdr interoperability and exact installed Pi version; recovery; bounded delegation; authenticated worker identity; hard policy and review gates; offline Mini behavior |
+| [OpenAI Symphony spec](https://github.com/openai/symphony/blob/main/SPEC.md) | Issue-driven scheduling and reconciliation reference | Whether a Pi/GitHub adapter can reuse the scheduling design; durable task evidence; bounded retries; policy enforcement |
+| [Gas City](https://github.com/gastownhall/gascity) | Configurable DAG workflows and role-agnostic orchestration | Complexity/operational cost for a two-host fleet, extensibility and safety |
+| Existing agent-setup + small controller | Keeps mature board/registry/HC integration; strongest direct control | Whether custom code has lower maintenance burden after alternatives are tested |
+
+Benchmark: a solo Pi baseline vs Herdsman vs the minimal controller with a Pi worker adapter. Use the same approved models, task contracts, repository snapshots, budget, independent evaluator and time limits. Do not compare incomparable provider/privacy policies. Record exact versions, trial count, task mix, evaluator criteria, raw outcomes, elapsed time, tokens/cost, quota consumption, human interventions and recovery behavior. Run repeat trials; acknowledge uncertainty and distinguish throughput from correctness. Start with at least 10 diverse representative synthetic tasks to exercise workflow behavior; expand to representative repository fixtures after security review. Small samples cannot certify 98% correctness.
+
+This reflects [Google Research's architecture scaling findings](https://www.research.google/blog/towards-a-science-of-scaling-agent-systems-when-and-why-agent-systems-work/), [Anthropic's planner/generator/evaluator approach](https://www.anthropic.com/research/harness-design-long-running-apps), and [Pi RPC's structured interface](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc.md). Use [Pi security guidance](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/security.md) as a starting point, not as a substitute for containment.
+
+## This PR: minimal falsifiable scheduling spike
+
+The Node 24 TypeScript experiment has no runtime dependencies. `node:sqlite` supplies a transactionally consistent single-host state store with WAL for file-backed DBs. The API builds a *fixed* DAG supplied by a trusted caller; no model is involved. It is deliberately not exposed over the network and no task launches an actual agent. The code exercises:
+
+1. Atomic DAG insertion, duplicate/missing dependency and cycle rejection.
+2. Ready-node scheduling and stage-specific claims; independent ready nodes can run simultaneously.
+3. A durable lease with worker ID, opaque token, monotonic per-task fencing number and expiry. Claim and event write are in one transaction. At most one live claim per node.
+4. Heartbeat extension and rejection of a stale or expired lease even before reconciliation.
+5. Reconcile expired leases after restart; bounded retries; propagate failed dependencies while unrelated work stays eligible.
+6. Append events in the same DB transaction as state transitions. Task views and events omit lease tokens.
+7. A synthetic PR workflow demonstrates fork/join and an explicit authorization gate. Evidence references are **only validated identifiers**, not real evidence or approvals. The general DAG API can represent other workflows and does not enforce that a caller supplies a canonical PR graph. Never use it as a live integration gate as written.
+
+```sh
+cd v2
+npm test
+```
+
+No `npm install` required on Node 24.12+. Node executes erasable TypeScript directly; this test command does **not** do static type checking. Introduce a pinned TypeScript compiler/CI type check before service code. SQLite is not placed on NFS or synced across hosts; only the controller owns the local DB. The spike has no migrations, schema version, event delivery/outbox, service auth, quotas, real verification, persistence failover, delay/backoff, cancellation protocol, or process isolation. A lease fences DB state transitions only: duplicated external side effects remain possible until a trusted broker enforces the fence, revokes capability and uses idempotency/reconciliation. `workerId` is synthetic identity, not authentication and not proof of an independent reviewer. Production should use a monotonic/validated time strategy; a large wall-clock change in this experiment can affect lease expiry.
+
+## Gated implementation roadmap
+
+### 0 — current-state inventory, alternative bake-off, and threat model
+
+- Snapshot local versions, dirty worktrees, `hc models` unpushed work, current agents/assignments, launch mechanisms and guardrails on both devices. Never log credentials or read forbidden paths. Do not change running processes or tasks.
+- Review candidate source, licenses, dependencies and version pins. Run Herdsman and Symphony-inspired cases in a disposable low-privilege environment; keep results and compare reuse/build options. If a candidate cannot uphold policy or requires broad credentials, reject it regardless of convenience.
+- Run the PR #1 doctor with a capped diagnostic key and approved test models. Distinguish gateway routing from upstream budget/compatibility failure. Separate live model availability from permission to disclose repository data.
+- Gate: decide adopt/wrap/build with an evidence-based ADR and explicit migration/rollback design. No fleet cutover before this decision.
+
+### 1 — deterministic pilot control plane (only after gate 0)
+
+- Merge architectural decisions and adopt or replace this spike based on bake-off. Version task contracts and workflow graph compiler; validate stage transitions, dependencies, file/branch/resource locks, concurrency, idempotency keys, leases, retry budgets/backoff, drain/off, crash recovery and append-only event audit. Permit execution only for approved, persisted graph versions. Existing task IDs need explicit import/mapping; no double dispatch during migration.
+- Add authenticated, stage-capability-scoped worker API and broker; no raw secret transfer to models or shell. Enforce lease fencing at every privileged action including broker and GitHub side effects. Use scoped/revocable credentials, separate integration identity, request limits and manual escalation.
+- Gate: deterministic tests with crash/restart, simultaneous claims, duplicate events, lease expiry/late response, user suspend, cancellation, budget exhaustion, and gate invalidation on changed revision. A terminal failure blocks dependent nodes, not all unrelated work.
+
+### 2 — actual Pi execution canary
+
+- Integrate Pi via typed JSON/RPC with real session/attempt IDs and durable handoff artifacts. Map run outcomes and inactive/retry/settled events correctly; control cancellation. Ensure lost lease/process disconnect cannot continue privileged operations. Use filesystem/process/network containment; Git worktrees alone are not a security boundary. Harden symlinks, shell variants, environment leakage, prompt injection, project-local extensions and credential access. Run only synthetic repos until validated.
+- Wire model verification and cost policy through LLMTrack and existing `hc models` work; per-route/key/model/protocol evidence, stale invalidation, explicit budget & privacy rules, no silent paid fallback. Add full streamed tool-call Pi canary, not just basic chat.
+- One planner, one implementer, one independent review identity: compare actual proof with the worker's assertions. Require test check, reviewer and CI from authoritative sources at the exact candidate SHA and integration/base revision as applicable. If HEAD changes, prior evidence is invalid. Use a trusted authorization decision and broker with branch protection/CI enforced; agents cannot approve themselves or merge as the operator.
+- Gate: pass canary and independent security review, including malformed/misleading agent events, invalid evidence, credential access denial, cross-machine partitions, restart and release with rollback. Verify no duplicate external operation after retry.
+
+### 3 — staged rollout
+
+- Start one disposable worker on Mini; then MacBook overflow, then project pilot on a low-risk explicitly authorized scope. Reconcile old fleet, drain and retain worktrees and state, then switch ownership atomically or roll back. Preserve current CI, independent review and authorization throughout. No blanket unattended production merges. Keep the original coordinator available for rollback but never concurrently dispatch the same task.
+- Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
+
+Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
