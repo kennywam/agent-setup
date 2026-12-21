@@ -32,7 +32,8 @@ export class ControlPlane {
     this.clock = clock;
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;');
-    this.initializeSchema();
+    try { this.initializeSchema(); }
+    catch (error) { this.db.close(); throw error; }
   }
 
   private initializeSchema() {
@@ -45,6 +46,7 @@ export class ControlPlane {
       // Version 1 has no cancelled status in its CHECK constraint. Rebuild only the
       // tasks table while foreign-key enforcement is paused, then validate every ref.
       this.db.exec('PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE;');
+      let transactionOpen=true;
       try {
         this.db.exec(`CREATE TABLE tasks_v2 (
           id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
@@ -58,18 +60,24 @@ export class ControlPlane {
         ALTER TABLE tasks_v2 RENAME TO tasks;
         CREATE INDEX task_queue ON tasks(status,stage,id);
         CREATE TABLE IF NOT EXISTS submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
-        PRAGMA user_version=2;
-        COMMIT;`);
+        `);
+        const violations=this.db.prepare('PRAGMA foreign_key_check').all();
+        if (violations.length) throw Error('database migration produced foreign-key violations');
+        this.db.exec('PRAGMA user_version=2; COMMIT;');
+        transactionOpen=false;
       } catch (error) {
-        this.db.exec('ROLLBACK; PRAGMA foreign_keys=ON;');
+        if (transactionOpen) this.db.exec('ROLLBACK;');
         throw error;
+      } finally {
+        this.db.exec('PRAGMA foreign_keys=ON;');
       }
-      this.db.exec('PRAGMA foreign_keys=ON;');
-      const violations = this.db.prepare('PRAGMA foreign_key_check').all();
-      if (violations.length) throw Error('database migration produced foreign-key violations');
       return;
     }
-    if (version === 2) return;
+    if (version === 2) {
+      const violations=this.db.prepare('PRAGMA foreign_key_check').all();
+      if (violations.length) throw Error('database contains foreign-key violations');
+      return;
+    }
     this.db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
