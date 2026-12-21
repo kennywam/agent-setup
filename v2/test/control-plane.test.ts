@@ -118,3 +118,21 @@ test('expired completion is rejected even before a reconciliation pass',t=>{
   assert.throws(()=>db.finish(lease,ok('late')),/stale/);
   assert.throws(()=>db.heartbeat(lease,100),/stale/);
 });
+
+test('graph submission is idempotent and rejects key reuse with different input',t=>{
+  const {db}=setup(t); const nodes=[{id:'a',stage:'plan' as const}];
+  db.submitGraph(nodes,'submit-1'); db.submitGraph(nodes,'submit-1');
+  assert.equal(db.list().length,1);
+  assert.throws(()=>db.submitGraph([{id:'b',stage:'plan'}],'submit-1'),/idempotency key reused/);
+  assert.deepEqual(db.list().map(row=>row.id),['a']);
+});
+
+test('cancellation invalidates an active lease and blocks dependent work',t=>{
+  const {db}=setup(t);
+  db.submitGraph([{id:'a',stage:'implement'},{id:'b',stage:'test',dependencies:['a']}]);
+  const lease=db.claim('worker','implement',100)!;
+  assert.equal(db.cancel('a'),'cancelled');
+  assert.throws(()=>db.finish(lease,ok('late-result')),/stale/);
+  assert.equal(db.claim('tester','test',100),null);
+  assert.deepEqual(db.list().map(row=>row.status),['cancelled','blocked']);
+});
