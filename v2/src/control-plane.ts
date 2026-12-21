@@ -1,5 +1,5 @@
 /** Offline scheduling spike. Not a worker launcher, verifier, auth boundary, or merge service. */
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 
 export const stages = ['plan', 'implement', 'test', 'review', 'ci', 'authorize', 'merge'] as const;
@@ -7,6 +7,7 @@ export type Stage = typeof stages[number];
 export type Status = 'queued' | 'leased' | 'done' | 'failed' | 'blocked' | 'cancelled';
 export type NodeSpec = { id: string; stage: Stage; dependencies?: string[]; maxAttempts?: number };
 export type Lease = { taskId: string; workerId: string; stage: Stage; fence: number; token: string; until: number };
+export type WorkerCredential = { workerId: string; token: string };
 // In the spike these are synthetic references. Production must obtain proof from trusted actors,
 // validate exact candidate revision, authorize operations, and never accept a worker's assertion alone.
 export type Outcome = { kind: 'success'; evidenceRef: string } | { kind: 'failure'; retryable: boolean };
@@ -38,7 +39,7 @@ export class ControlPlane {
   private initializeSchema() {
     const version = (this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version;
     const hasTasks = Boolean(this.db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='tasks'").get());
-    if (version > 2) throw Error('database schema is newer than this controller');
+    if (version > 3) throw Error('database schema is newer than this controller');
     if (version === 0 && hasTasks) throw Error('unversioned nonempty database is unsupported');
     this.db.exec('PRAGMA foreign_keys=ON;');
     if (version === 1) {
@@ -58,7 +59,8 @@ export class ControlPlane {
         ALTER TABLE tasks_v2 RENAME TO tasks;
         CREATE INDEX task_queue ON tasks(status,stage,id);
         CREATE TABLE IF NOT EXISTS submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
-        PRAGMA user_version=2;
+        CREATE TABLE workers (worker_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, stages_json TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+        PRAGMA user_version=3;
         COMMIT;`);
       } catch (error) {
         this.db.exec('ROLLBACK; PRAGMA foreign_keys=ON;');
@@ -69,7 +71,14 @@ export class ControlPlane {
       if (violations.length) throw Error('database migration produced foreign-key violations');
       return;
     }
-    if (version === 2) return;
+    if (version === 2) {
+      this.db.exec(`BEGIN IMMEDIATE;
+        CREATE TABLE workers (worker_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, stages_json TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+        PRAGMA user_version=3;
+        COMMIT;`);
+      return;
+    }
+    if (version === 3) return;
     this.db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
@@ -83,13 +92,57 @@ export class ControlPlane {
       CREATE TABLE events (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL,
         task_id TEXT NOT NULL REFERENCES tasks(id), event TEXT NOT NULL, fence INTEGER NOT NULL);
       CREATE TABLE submissions (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL);
+      CREATE TABLE workers (worker_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, stages_json TEXT NOT NULL, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
       CREATE INDEX task_queue ON tasks(status,stage,id);
       CREATE INDEX dep_reverse ON deps(depends_on);
-      PRAGMA user_version=2;
+      PRAGMA user_version=3;
       COMMIT;`);
   }
 
   close() { this.db.close(); }
+
+  /** Provisioning is an operator-side action. Return the bearer credential once. */
+  registerWorker(workerId: string, allowedStages: Stage[]): WorkerCredential {
+    key(workerId);
+    if (!Array.isArray(allowedStages) || allowedStages.length === 0 ||
+        allowedStages.some(stage => !stages.includes(stage)) || new Set(allowedStages).size !== allowedStages.length)
+      throw Error('invalid worker stage scope');
+    const token = randomBytes(32).toString('base64url');
+    const tokenHash = createHash('sha256').update(token).digest('hex');
+    this.db.prepare(`INSERT INTO workers(worker_id,token_hash,stages_json,enabled) VALUES(?,?,?,1)
+      ON CONFLICT(worker_id) DO UPDATE SET token_hash=excluded.token_hash,stages_json=excluded.stages_json,enabled=1`)
+      .run(workerId,tokenHash,JSON.stringify(allowedStages));
+    return {workerId,token};
+  }
+
+  revokeWorker(workerId: string): void {
+    key(workerId);
+    this.tx(() => {
+      this.db.prepare('UPDATE workers SET enabled=0 WHERE worker_id=?').run(workerId);
+      const now=this.clock();
+      const active=this.db.prepare("SELECT id,fence FROM tasks WHERE status='leased' AND worker_id=?").all(workerId) as {id:string;fence:number}[];
+      for (const task of active) {
+        this.db.prepare("UPDATE tasks SET status='cancelled',worker_id=NULL,lease_token=NULL,lease_until=NULL WHERE id=?").run(task.id);
+        this.event(task.id,'worker_revoked',task.fence,now);
+      }
+      this.reconcileLocked(now);
+    });
+  }
+
+  private authorizeWorker(credential: WorkerCredential, stage: Stage): string {
+    key(credential.workerId);
+    if (typeof credential.token !== 'string' || credential.token.length < 40) throw Error('invalid worker credential');
+    const row = this.db.prepare('SELECT token_hash,stages_json,enabled FROM workers WHERE worker_id=?').get(credential.workerId) as
+      {token_hash:string;stages_json:string;enabled:number} | undefined;
+    const supplied = Buffer.from(createHash('sha256').update(credential.token).digest('hex'));
+    const expected = Buffer.from(row?.token_hash ?? '0'.repeat(64));
+    const valid = timingSafeEqual(supplied,expected);
+    if (!row || row.enabled !== 1 || !valid) throw Error('unauthorized worker');
+    let scope: unknown;
+    try { scope=JSON.parse(row.stages_json); } catch { throw Error('invalid stored worker scope'); }
+    if (!Array.isArray(scope) || !scope.includes(stage)) throw Error('worker lacks stage capability');
+    return credential.workerId;
+  }
 
   private tx<T>(fn: () => T): T {
     this.db.exec('BEGIN IMMEDIATE');
@@ -184,10 +237,11 @@ export class ControlPlane {
   reconcile() { this.tx(() => this.reconcileLocked(this.clock())); }
 
   /** The future authenticated worker broker assigns stage capabilities; callers are trusted in this spike. */
-  claim(workerId: string, stage: Stage, ttlMs: number): Lease | null {
-    key(workerId); duration(ttlMs);
+  claim(credential: WorkerCredential, stage: Stage, ttlMs: number): Lease | null {
+    duration(ttlMs);
     if (!stages.includes(stage)) throw Error('invalid stage');
     return this.tx(() => {
+      const workerId=this.authorizeWorker(credential,stage);
       const now = this.clock(); this.reconcileLocked(now);
       const row = this.db.prepare(`SELECT t.* FROM tasks t WHERE t.status='queued' AND t.stage=?
         AND t.attempts<t.max_attempts AND NOT EXISTS (SELECT 1 FROM deps d JOIN tasks p ON p.id=d.depends_on
