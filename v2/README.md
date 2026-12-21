@@ -39,13 +39,13 @@ This reflects [Google Research's architecture scaling findings](https://www.rese
 
 ## This PR: minimal falsifiable scheduling spike
 
-The Node 24 TypeScript experiment has no runtime dependencies. `node:sqlite` supplies a transactionally consistent single-host state store with WAL for file-backed DBs. The API builds a *fixed* DAG supplied by a trusted caller; no model is involved. It is deliberately not exposed over the network and no task launches an actual agent. The code exercises:
+The Node 24 TypeScript experiment has no runtime dependencies. `node:sqlite` supplies a transactionally consistent single-host state store with WAL for file-backed DBs. The API builds a *fixed* DAG supplied by a trusted caller; no model is involved. It is deliberately not exposed over the network and no task launches an actual agent. Worker credentials are controller-provisioned bearer tokens, stored as hashes and scoped to stages. They are an in-process authorization primitive, not a transport security protocol. The code exercises:
 
 1. Atomic DAG insertion, duplicate/missing dependency and cycle rejection.
 2. Ready-node scheduling and stage-specific claims; independent ready nodes can run simultaneously.
-3. A durable lease with worker ID, opaque token, monotonic per-task fencing number and expiry. Claim and event write are in one transaction. At most one live claim per node.
+3. A durable lease with authenticated worker ID, opaque token, monotonic per-task fencing number and expiry. Claim and event write are in one transaction. At most one live claim per node. Worker revocation invalidates all its leases. Scope narrowing cancels leases for removed stages. Credential rotation preserves leases for stages that remain authorized.
 4. Heartbeat extension and rejection of a stale or expired lease even before reconciliation.
-5. Reconcile expired leases after restart; bounded retries; propagate failed dependencies while unrelated work stays eligible.
+5. Reconcile expired leases after restart; bounded retries; propagate failed, cancelled or revoked dependencies while unrelated work stays eligible. Cancellation invalidates controller state but cannot yet stop a process or revoke an external broker operation. Migrations from v1 and v2 cancel and fence unauthenticated active leases with audit events.
 6. Append events in the same DB transaction as state transitions. Task views and events omit lease tokens.
 7. A synthetic PR workflow demonstrates fork/join and an explicit authorization gate. Evidence references are **only validated identifiers**, not real evidence or approvals. The general DAG API can represent other workflows and does not enforce that a caller supplies a canonical PR graph. Never use it as a live integration gate as written.
 
@@ -54,7 +54,7 @@ cd v2
 npm test
 ```
 
-No `npm install` required on Node 24.12+. Node executes erasable TypeScript directly; this test command does **not** do static type checking. Introduce a pinned TypeScript compiler/CI type check before service code. SQLite is not placed on NFS or synced across hosts; only the controller owns the local DB. The spike has no migrations, schema version, event delivery/outbox, service auth, quotas, real verification, persistence failover, delay/backoff, cancellation protocol, or process isolation. A lease fences DB state transitions only: duplicated external side effects remain possible until a trusted broker enforces the fence, revokes capability and uses idempotency/reconciliation. `workerId` is synthetic identity, not authentication and not proof of an independent reviewer. Production should use a monotonic/validated time strategy; a large wall-clock change in this experiment can affect lease expiry.
+Install pinned development dependencies with `npm ci`, then run `npm run check` for strict type checking and tests. SQLite is not placed on NFS or synced across hosts; only the controller owns the local DB. Migrations validate foreign keys before committing or advancing the schema version and reject invalid legacy data. The spike still has no event delivery/outbox, network transport security, quotas, real verification, persistence failover, delay/backoff, process cancellation or process isolation. Worker credentials do not prove reviewer independence. A lease fences DB state transitions only: duplicated external side effects remain possible until a trusted broker enforces fencing and idempotency/reconciliation. Production should use a monotonic/validated time strategy; a large wall-clock change in this experiment can affect lease expiry.
 
 ## Gated implementation roadmap
 
