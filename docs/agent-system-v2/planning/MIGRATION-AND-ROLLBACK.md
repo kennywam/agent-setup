@@ -20,7 +20,7 @@ Immediately before implementation/canary, inventory on MacBook and Mini: host/OS
 
 Install candidate artifacts only in a disposable directory/account and test repo. Do not alter PATH defaults, shell aliases, service units or user-level Pi/HC config. Import a copy of a sanitized snapshot. Shadow mode may read task events and propose readiness/status but may not dispatch workers or write task authority. Compare V2 state projection against existing agent-bus source-of-truth and report divergence.
 
-**Gate:** schema upgrade, integrity checks, import mapping, backup restore and no-write behavior pass. Human approves progression to synthetic canary.
+**Gate:** schema upgrade, integrity checks, import mapping, backup restore and no-write behavior pass. Continue to offline synthetic qualification without changing live task ownership.
 
 ## Stage 2 — mock/synthetic qualification and security review
 
