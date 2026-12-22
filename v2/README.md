@@ -84,3 +84,7 @@ Install pinned development dependencies with `npm ci`, then run `npm run check` 
 - Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
 
 Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
+
+### Pi RPC adapter boundary
+
+`src/pi-rpc.ts` implements the initial JSONL client for Pi coding-agent **1.11.0**, the pinned protocol version. Its contract follows the tagged [RPC documentation](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/docs/rpc.md): responses are correlated by command ID, stdout is drained continuously, stderr is separate, stdin writes honor backpressure, and an accepted prompt does not count as finished until `agent_settled`. Tests use a mock process only. The adapter does not launch real inference, provide OS sandboxing, or by itself establish worker authorization, lease validity, or confirmed termination.
