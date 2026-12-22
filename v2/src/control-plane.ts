@@ -13,7 +13,7 @@ export type ExternalOperationIdentity = {
   repositoryId: string; targetResource: string; operationType: string; logicalActionId: string;
 };
 export type ExternalOperationState =
-  | 'prepared' | 'in_flight' | 'unknown_reconcile' | 'retry_ready' | 'succeeded' | 'failed_terminal';
+  | 'prepared' | 'in_flight' | 'unknown_reconcile' | 'retry_ready' | 'succeeded' | 'failed_terminal' | 'superseded';
 export type ExternalOperation = {
   logicalKey: string; taskId: string; repositoryId: string; targetResource: string;
   operationType: string; logicalActionId: string; requestHash: string; state: ExternalOperationState;
@@ -25,7 +25,8 @@ export type OperationResolution =
   | { kind: 'effect_found'; verifierId: string; sourceSystem: string; evidenceRef: string; remoteReference: string }
   | { kind: 'request_absent_terminal'; verifierId: string; sourceSystem: string; evidenceRef: string }
   | { kind: 'still_unknown'; verifierId: string; sourceSystem: string; evidenceRef: string }
-  | { kind: 'terminal_failure'; verifierId: string; sourceSystem: string; evidenceRef: string; errorClass: string };
+  | { kind: 'terminal_failure'; verifierId: string; sourceSystem: string; evidenceRef: string; errorClass: string }
+  | { kind: 'superseded'; verifierId: string; sourceSystem: string; evidenceRef: string };
 
 // In the spike these are synthetic references. Production must obtain proof from trusted actors,
 // validate exact candidate revision, authorize operations, and never accept a worker's assertion alone.
@@ -44,8 +45,12 @@ function duration(value: number) {
   return value;
 }
 function operationField(value: string) {
-  if (typeof value !== 'string' || value.length < 1 || value.length > 512 || !/^[\x20-\x7e]+$/.test(value))
+  if (typeof value !== 'string' || value.length < 1 || value.length > 512 || !/^[A-Za-z0-9_.:/@+-]+$/.test(value))
     throw Error('invalid operation identity field');
+  return value;
+}
+function operationErrorClass(value: string) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(value)) throw Error('invalid operation error class');
   return value;
 }
 function operationDigest(value: string) {
@@ -198,7 +203,7 @@ export class ControlPlane {
         logical_key TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id),
         repository_id TEXT NOT NULL, target_resource TEXT NOT NULL, operation_type TEXT NOT NULL,
         logical_action_id TEXT NOT NULL, request_hash TEXT NOT NULL,
-        state TEXT NOT NULL CHECK(state IN ('prepared','in_flight','unknown_reconcile','retry_ready','succeeded','failed_terminal')),
+        state TEXT NOT NULL CHECK(state IN ('prepared','in_flight','unknown_reconcile','retry_ready','succeeded','failed_terminal','superseded')),
         attempt INTEGER NOT NULL CHECK(attempt > 0), fence INTEGER NOT NULL CHECK(fence > 0),
         candidate_sha TEXT, base_sha TEXT, remote_reference TEXT, error_class TEXT,
         created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
@@ -350,7 +355,7 @@ export class ControlPlane {
       if (row.request_hash!==hash) throw Error('logical operation reused with different request hash');
       if (row.task_id!==lease.taskId) throw Error('logical operation belongs to a different task');
       if (row.state==='succeeded') return { decision:'complete', operation:operationView(row) };
-      if (row.state==='failed_terminal') return { decision:'terminal', operation:operationView(row) };
+      if (row.state==='failed_terminal' || row.state==='superseded') return { decision:'terminal', operation:operationView(row) };
       if (row.state==='retry_ready') {
         const unresolved=this.db.prepare(`SELECT * FROM external_operations
           WHERE repository_id=? AND target_resource=? AND operation_type=? AND logical_key<>?
@@ -394,7 +399,7 @@ export class ControlPlane {
 
   /** Record a sanitized transport failure while the authorizing lease is still current. */
   markExternalOperationUnknown(lease: Lease, identity: ExternalOperationIdentity, errorClass: string): ExternalOperation {
-    const normalized=operationIdentity(lease.taskId,identity), safeError=operationField(errorClass);
+    const normalized=operationIdentity(lease.taskId,identity), safeError=operationErrorClass(errorClass);
     return this.tx(()=>{
       const now=this.clock(), task=this.owned(lease,now);
       const row=this.db.prepare('SELECT * FROM external_operations WHERE logical_key=?').get(normalized.logicalKey) as ExternalOperationRow|undefined;
@@ -415,25 +420,28 @@ export class ControlPlane {
    */
   resolveExternalOperation(taskId: string, identity: ExternalOperationIdentity,
     resolution: OperationResolution): ExternalOperation {
-    if (!resolution || !['effect_found','request_absent_terminal','still_unknown','terminal_failure'].includes(resolution.kind))
+    if (!resolution || !['effect_found','request_absent_terminal','still_unknown','terminal_failure','superseded'].includes(resolution.kind))
       throw Error('invalid operation resolution');
     const normalized=operationIdentity(taskId,identity);
     const verifierId=key(resolution.verifierId), sourceSystem=operationField(resolution.sourceSystem),
       evidenceRef=operationField(resolution.evidenceRef);
     const remoteReference=resolution.kind==='effect_found' ? operationField(resolution.remoteReference) : null;
-    const errorClass=resolution.kind==='terminal_failure' ? operationField(resolution.errorClass) : null;
+    const errorClass=resolution.kind==='terminal_failure' ? operationErrorClass(resolution.errorClass) : null;
     return this.tx(()=>{
       const now=this.clock();
       const row=this.db.prepare('SELECT * FROM external_operations WHERE logical_key=?').get(normalized.logicalKey) as ExternalOperationRow|undefined;
       if (!row) throw Error('unknown logical operation');
       if (row.task_id!==taskId) throw Error('logical operation belongs to a different task');
       if (row.state==='succeeded' && resolution.kind==='effect_found') return operationView(row);
+      const canResolvePrepared=row.state==='prepared' && resolution.kind==='request_absent_terminal';
+      const canSupersede=row.state==='retry_ready' && resolution.kind==='superseded';
       if (row.state!=='in_flight' && row.state!=='unknown_reconcile' &&
-          !(row.state==='prepared' && resolution.kind==='request_absent_terminal'))
+          !canResolvePrepared && !canSupersede)
         throw Error('operation is not awaiting reconciliation');
       const state: ExternalOperationState = resolution.kind==='effect_found' ? 'succeeded' :
         resolution.kind==='request_absent_terminal' ? 'retry_ready' :
-        resolution.kind==='still_unknown' ? 'unknown_reconcile' : 'failed_terminal';
+        resolution.kind==='still_unknown' ? 'unknown_reconcile' :
+        resolution.kind==='superseded' ? 'superseded' : 'failed_terminal';
       this.db.prepare('UPDATE external_operations SET state=?,remote_reference=?,error_class=?,updated_at=? WHERE logical_key=?')
         .run(state,remoteReference,errorClass,now,normalized.logicalKey);
       const updated=this.db.prepare('SELECT * FROM external_operations WHERE logical_key=?').get(normalized.logicalKey) as ExternalOperationRow;
@@ -583,7 +591,8 @@ export class ControlPlane {
     return this.tx(() => {
       const now = this.clock(); const row = this.owned(lease,now);
       if (outcome.kind==='success') {
-        const unresolved=this.db.prepare("SELECT 1 AS found FROM external_operations WHERE task_id=? AND state<>'succeeded' LIMIT 1")
+        const unresolved=this.db.prepare(`SELECT 1 AS found FROM external_operations WHERE task_id=?
+          AND state IN ('prepared','in_flight','unknown_reconcile','retry_ready') LIMIT 1`)
           .get(row.id);
         if (unresolved) throw Error('task has an external operation that is not confirmed successful');
       }

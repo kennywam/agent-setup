@@ -169,14 +169,18 @@ test('external operation identity is stable across attempts and unresolved outco
   db.resolveExternalOperation('publish',externalEffect,{
     kind:'request_absent_terminal',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'terminal-absence-1',
   });
+  assert.equal(db.resolveExternalOperation('publish',externalEffect,{
+    kind:'superseded',verifierId:'controller',sourceSystem:'controller',evidenceRef:'candidate-replaced-1',
+  }).state,'superseded');
   const newer=db.prepareExternalOperation(second,newerRevisionEffect,'c'.repeat(64),{candidateSha:'b'.repeat(40)});
   assert.equal(newer.decision,'dispatch');
   const retried=db.prepareExternalOperation(second,externalEffect,requestHash,{candidateSha:'a'.repeat(40)});
-  assert.equal(retried.operation.logicalKey,newer.operation.logicalKey);
-  assert.equal(retried.decision,'reconcile');
+  assert.equal(retried.operation.logicalKey,created.operation.logicalKey);
+  assert.equal(retried.operation.state,'superseded');
+  assert.equal(retried.decision,'terminal');
   assert.equal(db.markExternalOperationInFlight(second,newerRevisionEffect),true);
-  assert.equal(db.externalOperation('publish',externalEffect)?.state,'retry_ready');
-  assert.equal(db.externalOperationEvents('publish',externalEffect).length,5);
+  assert.equal(db.externalOperation('publish',externalEffect)?.state,'superseded');
+  assert.equal(db.externalOperationEvents('publish',externalEffect).length,6);
 });
 
 test('confirmed external success is reused and a stale lease cannot change operation state',t=>{
@@ -196,6 +200,24 @@ test('confirmed external success is reused and a stale lease cannot change opera
   assert.equal(resolved.state,'succeeded');
   assert.equal(db.prepareExternalOperation(successor,externalEffect,requestHash).decision,'complete');
   assert.equal(db.finish(successor,ok('verified-task-result')),'done');
+});
+
+test('terminal remote absence rearms the same logical effect without changing its key',t=>{
+  const {db}=setup(t); db.submitGraph([{id:'publish',stage:'implement',maxAttempts:2}]);
+  const first=claimFor(db,'builder','implement',100)!;
+  const prepared=db.prepareExternalOperation(first,externalEffect,requestHash);
+  db.markExternalOperationInFlight(first,externalEffect);
+  db.markExternalOperationUnknown(first,externalEffect,'connection_reset');
+  db.finish(first,{kind:'failure',retryable:true});
+  const second=claimFor(db,'builder','implement',100)!;
+  db.resolveExternalOperation('publish',externalEffect,{
+    kind:'request_absent_terminal',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'terminal-absence-2',
+  });
+  const retried=db.prepareExternalOperation(second,externalEffect,requestHash);
+  assert.equal(retried.decision,'dispatch');
+  assert.equal(retried.operation.logicalKey,prepared.operation.logicalKey);
+  assert.equal(retried.operation.attempt,2);
+  assert.equal(db.markExternalOperationInFlight(second,externalEffect),true);
 });
 
 test('two controller connections cannot authorize duplicate dispatch for one logical effect',t=>{
