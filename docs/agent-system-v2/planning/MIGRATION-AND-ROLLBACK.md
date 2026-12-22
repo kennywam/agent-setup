@@ -7,7 +7,7 @@ Status: proposed. This document authorizes no installation, live harness change,
 - Mini remains the one authoritative coordinator until an explicitly approved ownership cutover. Do not start a second writable scheduler.
 - Preserve live task state, assignments, messages, worktrees and coordinator process. No process is interrupted for inventory.
 - Existing security, budget, provider, worktree, independent review and CI gates remain active.
-- No simultaneous old/new dispatch for one logical task. A migration fence and ownership record prevent duplicate assignment.
+- No simultaneous old/new dispatch for one logical task. A migration fence and ownership record prevent duplicate assignment. Each worker attempt has its own mutable workspace and Git metadata. Do not give successor attempts the prior attempt workspace while a prior process or child is unconfirmed.
 - Every stage has a stop condition and a tested rollback path. Rollback never silently rewinds accepted repository commits or external GitHub effects.
 
 ## Stage 0 — preflight inventory (read-only)
@@ -22,21 +22,23 @@ Install candidate artifacts only in a disposable directory/account and test repo
 
 **Gate:** schema upgrade, integrity checks, import mapping, backup restore and no-write behavior pass. Human approves progression to synthetic canary.
 
-## Stage 2 — synthetic canary
+## Stage 2 — mock/synthetic qualification and security review
 
 Run the deterministic controller with a Pi implementer and independent reviewer against mock or synthetic tasks. Start with mock Pi RPC, then an isolated Pi process pointed at a local mock gateway. No inference is needed for this gate. Any real LLMTrack inference requires separate authorization and the unchanged budget envelope in the test plan. Validate broker cancellation, process termination, fencing, evidence, operation reconciliation and logs. The reviewer must be a separate worker identity. Do not use active assignments or live project work.
 
-**Gate:** no unauthorized action; all mandatory security and CI gates; benchmark readiness; rollback drill pass.
+**Gate:** no unauthorized action; all mandatory security and CI gates; independent security review; frozen benchmark manifest and recovery matrix; offline rollback rehearsal pass.
 
-## Stage 3 — per-host isolated canaries
+## Stage 3 — authorized paired benchmark
 
-Run one low-risk, non-production task on MacBook and one on Mini, sequentially. Mini canary requires explicit operator scheduling that confirms the current coordinator and all active assignments remain unaffected. Disable automatic task discovery/dispatch and opt in one task by immutable ID. Keep the existing fleet authoritative. Do not canary both hosts concurrently until single-host result is reviewed.
+Run the frozen ten-task comparison described in `TEST-AND-BENCHMARK-PLAN.md` under a separately authorized allowance that does not exceed existing caps. Mock/synthetic qualification and independent security review must already pass. Do not modify fixtures, denominators, thresholds or budget policy after observing a result.
 
-**Gate per host:** exact task evidence, no duplicate dispatch, budgets respected, worker cleanup verified, operator can explain task state from HC/Herdr, and rollback succeeds.
+**Gate:** all proposed benchmark thresholds pass; every failed task is investigated and documented; any metric that cannot be fairly paired is marked inconclusive, not passed.
 
-## Stage 4 — gradual task-class expansion
+## Stage 4 — per-host isolated canaries and rollback
 
-After canary review, expand only to named low-risk task classes with capped concurrency. Keep high-risk/security/release work on existing gated path until separately validated. Maintain a per-task ownership marker and dispatch fence. Before each expansion, review correctness, cost, human intervention, failures and rollback capacity. Compare against the ten-task benchmark; do not substitute canary anecdotes.
+After the benchmark passes, run one low-risk isolated canary on one host, then review before the second host. Mini canary scheduling must confirm the current coordinator and active assignments remain unaffected. Disable automatic discovery/dispatch and opt in one immutable task ID. Keep the existing fleet authoritative. Verify exact evidence, no duplicate operation, unchanged budget caps, process cleanup and rollback on each host.
+
+**Gate:** both hosts pass their canary and rollback checks. Then expand only to named low-risk task classes with capped concurrency. Keep high-risk/security/release work on its existing gated path until separately validated. Maintain a per-task ownership marker and dispatch fence. Review correctness, cost, intervention and failures before any expansion.
 
 ## Stage 5 — fleet cutover
 

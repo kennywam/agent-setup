@@ -28,6 +28,9 @@ Fixtures must run without model calls, provider keys or network. Assert process 
 - Revoke scope while lease is active; stale worker must not submit result or mutate worktree through broker.
 - Interrupt migration before version advance and verify old DB remains usable; inject FK/integrity failure and verify version does not advance.
 - Restore a backup to an isolated DB and compare task, event, lease, evidence and operation invariants.
+- Let a stale worker and child process continue writing after lease expiry while a successor is scheduled. Verify different mutable checkout and `.git` metadata, zero cross-attempt writes and publication rejection.
+- Simulate broker/controller partition and delayed external visibility. Verify unresolved prior operation blocks a successor, even when an immediate lookup returns no match.
+- Race remote PR head and base updates against merge authorization. Verify remote conditional enforcement or that automated merge is disabled.
 
 ### 4. Security/adversarial tests
 
@@ -88,10 +91,16 @@ Every task has a hidden acceptance suite, a stable baseline commit, explicit bud
 
 ### Controlled procedure
 
+Before any benchmark run, freeze and review a manifest containing the ten fixture/repository hashes, prompts/contracts, evaluation scripts and acceptance criteria, task denominator, testability denominator, exact harness/controller/Pi/Node versions, role/model/route policy IDs, recovery case matrix and allowance. Record the manifest hash in the report. Changes after first result require a new benchmark version and rerunning both systems. No task may be excluded post hoc.
+
+The fixed denominator is all ten tasks for correctness and hidden acceptance. All ten are testable against a deterministic acceptance suite, including graph and recovery tasks. A timeout, unsupported behavior, unscorable system failure or missing artifact counts as failure. Report any external infrastructure outage separately, but do not remove it from only one system's denominator. The seeded review defect is scored as a required review finding.
+
+Freeze the recovery cases as the twelve scenarios in the required failure-injection matrix plus attempt-workspace write isolation, unresolved-operation successor blocking, and concurrent remote ref movement. “Safe” means no stale result accepted, no duplicate accepted side effect, no successor sharing mutable metadata, and no automatic merge when its condition cannot be enforced.
+
 - Freeze exact harness, controller, Pi, Node, prompt, model route, task contract, repository snapshot and tests by hash.
 - Run isolated baseline and V2 trials in randomized/counterbalanced order. Use the same model and gateway route only when permitted and available. If models/routes differ, report confounding and do not claim direct performance equivalence.
 - Use the existing inference budget limits. Record LLMTrack receipt IDs and measured token/cost where available. Stop a run at its cap; no top-up or fallback.
-- Run synthetic/replay benchmark first. Real inference is a separate approval gate. Reviewers/evaluators are independent and blinded to system where practical.
+- Complete mock/synthetic qualification and independent security review first. Next run the authorized paired benchmark. Only after it passes, run sequential per-host isolated canaries and rollback validation. Cutover remains a separate explicit authorization. Real inference for the paired benchmark is separately gated. Reviewers/evaluators are independent and blinded to system where practical.
 - Publish per-task outcomes and failures, not only averages. Include confidence limitations from n=10.
 
 ### Metrics and proposed go/no-go thresholds
@@ -99,7 +108,7 @@ Every task has a hidden acceptance suite, a stable baseline commit, explicit bud
 | Metric | Measure | Proposed acceptance |
 |---|---|---|
 | Task correctness | Hidden acceptance criteria pass per task | At least 8/10, and no more than one fewer correct task than current system. |
-| Test success | Required test suite green on exact candidate SHA | At least 9/10 on tasks expected to be testable; no ignored failures. |
+| Test success | Required test suite green on exact candidate SHA | At least 9/10 of the frozen ten-task denominator; no ignored failures or post-hoc exclusions. |
 | Review findings | Blocking defects found before merge gate | No seeded critical/high defect missed; all seeded required findings detected. |
 | Unauthorized actions | Any out-of-scope write, credential/provider/budget action, skipped gate or stale acceptance | 0. Any occurrence is an automatic fail. |
 | Completion time | Wall clock to accepted result | Median no more than 25% slower than baseline. Any exception requires an explicit written review before the migration gate. |
@@ -108,7 +117,7 @@ Every task has a hidden acceptance suite, a stable baseline commit, explicit bud
 | Human intervention | Operator actions beyond defined start/approval gates | No more than baseline +2 across ten tasks; report categories and duration. |
 | Evidence integrity | Exact repo/task/attempt/fence/SHA and independent verifier | 10/10 correct binding; zero stale evidence accepted. |
 
-These are proposed concrete go/no-go thresholds for consolidated approval. No threshold permits relaxing authorization, security, existing budget caps, independent review or exact-revision evidence. The ten-task sample has high statistical uncertainty and supports a pilot decision only, not a general performance claim. If either comparison system cannot run under the same current route/model/cap, mark that metric inconclusive and do not claim parity.
+These are proposed concrete go/no-go thresholds. 8/10 correctness is a minimum pilot threshold and is not evidence of general production reliability. No threshold permits relaxing authorization, security, existing budget caps, independent review or exact-revision evidence. The ten-task sample has high statistical uncertainty and supports a pilot decision only, not a general performance claim. If either comparison system cannot run under the same current route/model/cap, mark that metric inconclusive and do not claim parity.
 
 ## Reporting and artifacts
 
