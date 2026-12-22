@@ -67,7 +67,8 @@ test('launches with only an ephemeral Pi agent dir and closes proxy/config after
     assert.equal(upstream.status, 200);
     assert.match(gateway.seenAuthorization(), /^Bearer upstream-mock-secret-only$/);
     active = false;
-    assert.equal((await fetch(`${proxyBase}/v1/models`, { headers: { authorization: `Bearer ${provider.apiKey}` } })).status, 403);
+    await new Promise(resolve => setTimeout(resolve, 300));
+    await assert.rejects(() => fetch(`${proxyBase}/v1/models`, { headers: { authorization: `Bearer ${provider.apiKey}` } }));
     fake.finish();
     await managed.waitForExit();
     await assert.rejects(() => readdir(agentDir));

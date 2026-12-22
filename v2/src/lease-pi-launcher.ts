@@ -64,9 +64,24 @@ export function createLeasePiProcessLauncher<TClient>(options: LeasePiLauncherOp
       });
       const env = { ...safeWorkerEnv, ...config.env };
       const process = await options.createProcessLauncher(env)(input);
+      let proxyClosePromise: Promise<void> | undefined;
+      const stopProxy = () => proxyClosePromise ??= proxy.close().catch(() => {});
+      const leaseMonitor = setInterval(() => {
+        try {
+          if (!gatewayPolicy.isLeaseActive(input.lease.taskId, input.lease.fence)) {
+            clearInterval(leaseMonitor);
+            void stopProxy();
+          }
+        } catch {
+          clearInterval(leaseMonitor);
+          void stopProxy();
+        }
+      }, 250);
+      leaseMonitor.unref();
       let cleanupPromise: Promise<void> | undefined;
       const cleanup = () => cleanupPromise ??= (async () => {
-        await Promise.all([proxy.close(), config!.dispose()]);
+        clearInterval(leaseMonitor);
+        await Promise.all([stopProxy(), config!.dispose()]);
       })();
       return {
         client: process.client,
