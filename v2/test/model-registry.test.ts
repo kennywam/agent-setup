@@ -139,6 +139,7 @@ test("gateway model client restricts transport and never stores credentials", as
   let authorization = "";
   const client = new GatewayModelClient(
     "https://llmtrack.example/v1",
+    "https://llmtrack.example/v1",
     () => "test-secret",
     async (input, init) => {
       requested = input.toString();
@@ -156,7 +157,21 @@ test("gateway model client restricts transport and never stores credentials", as
   assert.equal(result.models[0]?.state, "untested");
   assert.ok(!JSON.stringify(result).includes("test-secret"));
   assert.throws(
-    () => new GatewayModelClient("http://public.example/v1", () => "key"),
+    () =>
+      new GatewayModelClient(
+        "https://api.openai.com/v1",
+        "https://llmtrack.example/v1",
+        () => "key",
+      ),
+    /does not match the approved LLMTrack endpoint/,
+  );
+  assert.throws(
+    () =>
+      new GatewayModelClient(
+        "http://public.example/v1",
+        "http://public.example/v1",
+        () => "key",
+      ),
     /HTTPS or loopback/,
   );
 });
@@ -164,6 +179,7 @@ test("gateway catalogue failures preserve prior model data and stop automatic ro
   const { registry } = setup(t);
   registry.refresh({ modelIds: [policy.id], fetchedAt: 9000 }, [policy]);
   const client = new GatewayModelClient(
+    "https://llmtrack.example/v1",
     "https://llmtrack.example/v1",
     () => "key",
     async () => new Response("", { status: 429 }),

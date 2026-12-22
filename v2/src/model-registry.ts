@@ -92,6 +92,7 @@ export class GatewayModelClient {
   private readonly clock: () => number;
   constructor(
     baseUrl: string,
+    approvedGatewayUrl: string,
     key: () => string,
     fetcher: FetchLike = fetch,
     clock: () => number = Date.now,
@@ -100,6 +101,15 @@ export class GatewayModelClient {
     this.fetcher = fetcher;
     this.clock = clock;
     const parsed = new URL(baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
+    const approved = new URL(
+      approvedGatewayUrl.endsWith("/")
+        ? approvedGatewayUrl
+        : `${approvedGatewayUrl}/`,
+    );
+    if (parsed.href !== approved.href)
+      throw new Error(
+        "gateway URL does not match the approved LLMTrack endpoint",
+      );
     if (
       parsed.username ||
       parsed.password ||
