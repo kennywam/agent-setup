@@ -128,8 +128,8 @@ export class PiWorkerBroker {
     }
   }
   private async stopProcess(active:{lease:Lease;process:ManagedPiProcess;workspace:string;timer:NodeJS.Timeout;settled:boolean}) {
-    const close=active.process.client.close(1000);
-    let exited=await Promise.race([active.process.waitForExit().then(()=>true),close.then(result=>result.exited)]);
+    void active.process.client.close(1000).catch(() => {});
+    let exited=await Promise.race([active.process.waitForExit().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),1200))]);
     if (!exited) active.process.terminate('SIGTERM');
     exited=await Promise.race([active.process.waitForExit().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),3000))]);
     this.journal.update(active.lease,exited?'terminated':'termination_unconfirmed',active.process.pid);
