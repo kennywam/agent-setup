@@ -84,3 +84,9 @@ Install pinned development dependencies with `npm ci`, then run `npm run check` 
 - Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
 
 Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
+
+### Revision-bound evidence boundary
+
+`v2/src/evidence-store.ts` provides a durable local evidence ledger. Evidence records contain task, repository, immutable Git revision, attempt, lease fence, authenticated verifier identity, outcome, dependencies and current/invalidation state. The store is constructed with a controller-backed `LeaseFenceAuthority`, so stale or unknown fences cannot create evidence. Verifier credentials are random bearer tokens stored only as SHA-256 hashes and scoped to worker claims, tests, reviews, CI, authorization or controller revision updates. Worker records can only be `claimed`, never trusted verification. Merge authorization requires passed review and CI evidence for the exact current revision. A revision update invalidates old evidence and its dependent approvals transitively.
+
+`assertMergeAuthorized` is a deterministic local evidence check. It does not atomically merge a remote ref. The eventual GitHub adapter still needs conditional merge / merge-queue enforcement against the expected candidate and current base. Verifier provisioning, fence-authority integration and the remote merge gate remain reviewable security boundaries.
