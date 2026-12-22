@@ -88,3 +88,7 @@ Once approved, let Codex work continuously through bounded implementation batche
 ### Pi RPC adapter boundary
 
 `src/pi-rpc.ts` implements the initial JSONL client for Pi coding-agent **1.11.0**, the pinned protocol version. Its contract follows the tagged [RPC documentation](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/docs/rpc.md): responses are correlated by command ID, stdout is drained continuously, stderr is separate, stdin writes honor backpressure, and an accepted prompt does not count as finished until `agent_settled`. Tests use a mock process only. The adapter does not launch real inference, provide OS sandboxing, or by itself establish worker authorization, lease validity, or confirmed termination.
+
+### Worker broker lifecycle boundary
+
+`src/worker-broker.ts` adds an offline broker lifecycle core with per-attempt/per-fence workspace paths, a durable SQLite session journal, heartbeat-based lease validation, controller cancellation, Pi abort/shutdown, and a termination gate before result verification. It blocks new attempts while a prior process is orphaned and requires durable supervisor evidence to clear that gate after controller restart. Tests inject mock processes only. Workspace separation is defense-in-depth and is not an OS sandbox. A real cross-platform process supervisor, authenticated controller transport, network/filesystem isolation, and independent security review are still required before any live worker integration. Controller cancellation does not assert cancellation of external operations.
