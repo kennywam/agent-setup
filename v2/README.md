@@ -84,3 +84,7 @@ Install pinned development dependencies with `npm ci`, then run `npm run check` 
 - Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
 
 Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
+
+### Model registry boundary
+
+`v2/src/model-registry.ts` provides durable gateway catalogue discovery and refresh, last-known-good persistence, distinct discovered/untested/verified/failed/stale states, route-policy-bound validation evidence, exact-model selection, and stable gateway/provider failure classes. `GatewayModelClient` only reads the OpenAI-compatible `/v1/models` catalogue through an HTTPS gateway URL or loopback mock. It takes its credential from a caller-supplied secret source, rejects redirects, bounds response size, and never persists the key. Free/paid status and token limits come from explicit route policy and validation evidence. There is no automatic fallback. Inference probes are an injected interface gated by explicit policy. Tests use a mock transport and synthetic probe results only. No inference, budget change, or provider route was exercised.
