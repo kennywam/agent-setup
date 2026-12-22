@@ -85,3 +85,7 @@ Install pinned development dependencies with `npm ci`, then run `npm run check` 
 - Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
 
 Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
+
+### External-operation adapter boundary
+
+`v2/src/external-operation-runner.ts` coordinates the durable operation ledger with an injected remote adapter. It commits `in_flight` before dispatch, passes the stable logical key and request hash, checks that the in-memory payload matches that hash, and never persists the payload. Ambiguous results stay unresolved. Retries happen only after the remote adapter returns authoritative proof that a prior request cannot still complete. Adapter modes require remote idempotency, conditional revision enforcement, or authoritative lookup. No exactly-once guarantee is claimed. This batch uses only a synthetic remote in tests and sends no GitHub writes.
