@@ -8,6 +8,7 @@ import { createLeasePiProcessLauncher } from './lease-pi-launcher.ts';
 import { createPiProcessLauncher } from './pi-process.ts';
 import type { PiProxyModel } from './pi-proxy-config.ts';
 import { SUPPORTED_PI_RPC_VERSION } from './pi-rpc.ts';
+import type { ResourceLimits } from './resource-limits.ts';
 import { confine } from './sandbox.ts';
 import { PiWorkerBroker, type BrokerJournal, type WorkerVerifier } from './worker-broker.ts';
 import { prepareWorkspace } from './workspace.ts';
@@ -33,6 +34,7 @@ export type PiWorkerOptions = {
   leaseTtlMs?: number;
   heartbeatEveryMs?: number;
   maxRuntimeMs?: number;
+  limits?: ResourceLimits;
 };
 
 /** The attempt's checkout inside the broker's attempt directory. */
@@ -65,7 +67,7 @@ export async function createPiWorkerBroker(options: PiWorkerOptions): Promise<Pi
       createProcessLauncher: (env, access) => createPiProcessLauncher({
         executable, executableArgs: [...prefix, ...PI_ARGS, '--provider', 'hc-lease-proxy', '--model', model.id],
         env: { ...env, HOME: access.agentDirectory, TMPDIR: access.agentDirectory },
-        sandbox: command => confine(command, { proxyBaseUrl: access.proxyBaseUrl, readOnly: options.runtimePaths, writable: [access.agentDirectory] }),
+        sandbox: command => confine(command, { proxyBaseUrl: access.proxyBaseUrl, readOnly: options.runtimePaths, writable: [access.agentDirectory], limits: options.limits }),
       }),
     });
     return launch({ ...input, cwd: checkout });

@@ -12,6 +12,8 @@ export type ManagedPiProcess = {
   pid: number;
   waitForExit: () => Promise<ProcessExit>;
   terminate: (signal: NodeJS.Signals) => void;
+  /** Set when a resource limit stopped the process. */
+  stopReason?: () => string | null;
 };
 export type BrokerControl = {
   heartbeat(lease: Lease, ttlMs: number): Lease;
@@ -132,6 +134,9 @@ export class PiWorkerBroker {
       if (!verified.trusted) throw new Error('worker result lacks trusted verification');
       this.control.finish(active.lease,verified.outcome);
       return verified;
+    } catch (error) {
+      const reason=process.stopReason?.();
+      throw reason ? new Error(reason,{cause:error}) : error;
     } finally {
       clearTimeout(deadline); clearInterval(active.timer);
       // The journal keeps blocking successors until this confirms that the process is gone.

@@ -139,7 +139,11 @@ The lease ceiling here is measured in requested output tokens and request count 
 
 `src/pi-worker.ts` joins the pieces into one broker. For each lease it provisions the durable budget, clones the approved base commit into an attempt-only checkout, starts the lease proxy, and runs Pi inside an OS sandbox. `src/workspace.ts` then copies the worker's commit into the trusted repository as `refs/hc-attempts/*` without running hooks or commands from the worker's checkout.
 
-`src/sandbox.ts` uses `sandbox-exec` on macOS and Bubblewrap on Linux. The worker can write only to its checkout, session and lease directories, can read only system files and the listed runtime installs, and can connect only to its own lease proxy. A host without one of these tools is refused. The sandbox does not limit CPU, memory, disk or process count. It still needs an independent security review before real inference.
+`src/sandbox.ts` uses `sandbox-exec` on macOS and Bubblewrap on Linux. The worker can write only to its checkout, session and lease directories, can read only system files and the listed runtime installs, and can connect only to its own lease proxy. A host without one of these tools is refused. It still needs an independent security review before real inference.
+
+`src/resource-limits.ts` limits each worker: 4 GB of memory, 512 processes, two CPU cores and 10 GB of disk by default. On Linux a systemd user scope enforces memory, processes and CPU in the kernel, so the host needs a systemd user session. Disk is checked by polling on both systems. macOS has no equivalent, so memory and processes are polled there too: a worker can briefly exceed them, a process that detaches between two polls can escape tracking, and CPU is not limited. Run untrusted or heavy work on Linux.
+
+`src/verify.ts` runs the operator's checks on the exact collected commit. Each check gets a fresh checkout and a sandbox with no network, so dependencies must already be installed offline or listed in `readOnly`. Use it inside the broker's `verify` step: a project's tests run the worker's code, so they must never run directly on the host.
 
 Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
 

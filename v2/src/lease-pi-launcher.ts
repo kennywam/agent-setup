@@ -10,6 +10,7 @@ export type ManagedPiProcessLike<TClient = unknown> = {
   pid: number;
   waitForExit(): Promise<ProcessExit>;
   terminate(signal: NodeJS.Signals): void;
+  stopReason?(): string | null;
 };
 export type PiProcessLauncher<TClient = unknown> = (input: PiProcessInput) => Promise<ManagedPiProcessLike<TClient>>;
 export type LeaseGatewayPolicy = Omit<GatewayProxyPolicy, 'taskId' | 'leaseFence'>;
@@ -89,6 +90,7 @@ export function createLeasePiProcessLauncher<TClient>(options: LeasePiLauncherOp
         client: process.client,
         pid: process.pid,
         terminate: signal => process.terminate(signal),
+        stopReason: () => process.stopReason?.() ?? null,
         waitForExit: async () => {
           const result = await process.waitForExit();
           await cleanup();
