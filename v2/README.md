@@ -47,14 +47,15 @@ The Node 24 TypeScript experiment has no runtime dependencies. `node:sqlite` sup
 4. Heartbeat extension and rejection of a stale or expired lease even before reconciliation.
 5. Reconcile expired leases after restart; bounded retries; propagate failed, cancelled or revoked dependencies while unrelated work stays eligible. Cancellation invalidates controller state but cannot yet stop a process or revoke an external broker operation. Migrations from v1 and v2 cancel and fence unauthenticated active leases with audit events.
 6. Append events in the same DB transaction as state transitions. Task views and events omit lease tokens.
-7. A synthetic PR workflow demonstrates fork/join and an explicit authorization gate. Evidence references are **only validated identifiers**, not real evidence or approvals. The general DAG API can represent other workflows and does not enforce that a caller supplies a canonical PR graph. Never use it as a live integration gate as written.
+7. A schema-v4 external-operation ledger gives each logical effect a stable identity that is unchanged across attempts. It persists request hashes, current attempt/fence, state and reconciliation evidence. Duplicate same-hash calls reuse the existing record; different hashes fail closed; unresolved effects block successor operations against the same target; and a task cannot finish successfully while an external operation lacks confirmed success. Confirmed terminal absence may re-arm the same logical effect. The ledger does not send network requests, authenticate a remote verifier or prove exactly-once external effects.
+8. A synthetic PR workflow demonstrates fork/join and an explicit authorization gate. Evidence references are **only validated identifiers**, not real evidence or approvals. The general DAG API can represent other workflows and does not enforce that a caller supplies a canonical PR graph. Never use it as a live integration gate as written.
 
 ```sh
 cd v2
 npm test
 ```
 
-Install pinned development dependencies with `npm ci`, then run `npm run check` for strict type checking and tests. SQLite is not placed on NFS or synced across hosts; only the controller owns the local DB. Migrations validate foreign keys before committing or advancing the schema version and reject invalid legacy data. The spike still has no event delivery/outbox, network transport security, quotas, real verification, persistence failover, delay/backoff, process cancellation or process isolation. Worker credentials do not prove reviewer independence. A lease fences DB state transitions only: duplicated external side effects remain possible until a trusted broker enforces fencing and idempotency/reconciliation. Production should use a monotonic/validated time strategy; a large wall-clock change in this experiment can affect lease expiry.
+Install pinned development dependencies with `npm ci`, then run `npm run check` for strict type checking and tests. SQLite is not placed on NFS or synced across hosts; only the controller owns the local DB. Migrations validate foreign keys before committing or advancing the schema version and reject invalid legacy data. The spike still has no event delivery/outbox, network transport security, quotas, real evidence verification, persistence failover, delay/backoff, process cancellation or process isolation. Worker credentials do not prove reviewer independence. The external-operation ledger is persistence and transition logic only, with no network adapter or authenticated reconciliation service. A lease fences DB state transitions only: external effects require a trusted broker, conditional remote operations and reconciliation. Production should use a monotonic/validated time strategy; a large wall-clock change in this experiment can affect lease expiry.
 
 ## Gated implementation roadmap
 
@@ -84,3 +85,62 @@ Install pinned development dependencies with `npm ci`, then run `npm run check` 
 - Gate: demonstrate improved or comparable quality and reliability against baseline at acceptable cost. Retain human involvement for architectural choices, security reviews, phase transitions, and unrecoverable failures.
 
 Once approved, let Codex work continuously through bounded implementation batches rather than requiring Kennedy's intervention for each batch. Keep human attention for security reviews, architectural decisions and phase transitions; preserve review and CI gates. Do not let this instruction override explicit approval requirements or operational authorization.
+
+### External-operation adapter boundary
+
+`v2/src/external-operation-runner.ts` coordinates the durable operation ledger with an injected remote adapter. It commits `in_flight` before dispatch, passes the stable logical key and request hash, checks that the in-memory payload matches that hash, and never persists the payload. Ambiguous results stay unresolved. Retries happen only after the remote adapter returns authoritative proof that a prior request cannot still complete. Adapter modes require remote idempotency, conditional revision enforcement, or authoritative lookup. No exactly-once guarantee is claimed. This batch uses only a synthetic remote in tests and sends no GitHub writes.
+
+### Revision-bound evidence boundary
+
+`v2/src/evidence-store.ts` provides a durable local evidence ledger. Evidence records contain task, repository, immutable Git revision, attempt, lease fence, authenticated verifier identity, outcome, dependencies and current/invalidation state. The store is constructed with a controller-backed `LeaseFenceAuthority`, so stale or unknown fences cannot create evidence. Verifier credentials are random bearer tokens stored only as SHA-256 hashes and scoped to worker claims, tests, reviews, CI, authorization or controller revision updates. Worker records can only be `claimed`, never trusted verification. Merge authorization requires passed review and CI evidence for the exact current revision. A revision update invalidates old evidence and its dependent approvals transitively.
+
+`assertMergeAuthorized` is a deterministic local evidence check. It does not atomically merge a remote ref. The eventual GitHub adapter still needs conditional merge / merge-queue enforcement against the expected candidate and current base. Verifier provisioning, fence-authority integration and the remote merge gate remain reviewable security boundaries.
+
+### Model registry boundary
+
+`v2/src/model-registry.ts` provides durable gateway catalogue discovery and refresh, last-known-good persistence, distinct discovered/untested/verified/failed/stale states, route-policy-bound validation evidence, exact-model selection, and stable gateway/provider failure classes. `GatewayModelClient` only reads the OpenAI-compatible `/v1/models` catalogue through an HTTPS endpoint that exactly matches the approved LLMTrack gateway URL or a loopback mock. Direct provider URLs fail closed unless they match the independently supplied approved LLMTrack endpoint. It takes its credential from a caller-supplied secret source, rejects redirects, bounds response size, and never persists the key. Free/paid status and token limits come from explicit route policy and validation evidence. There is no automatic fallback. Inference probes are an injected interface gated by explicit policy. Tests use a mock transport and synthetic probe results only. No inference, budget change, or provider route was exercised.
+
+### Pi RPC adapter boundary
+
+`src/pi-rpc.ts` implements the initial JSONL client for Pi coding-agent **1.11.0**, the pinned protocol version. Its contract follows the tagged [RPC documentation](https://github.com/earendil-works/pi/blob/v1.11.0/packages/coding-agent/docs/rpc.md): responses are correlated by command ID, stdout is drained continuously, stderr is separate, stdin writes honor backpressure, and an accepted prompt does not count as finished until `agent_settled`. Tests use a mock process only. The adapter does not launch real inference, provide OS sandboxing, or by itself establish worker authorization, lease validity, or confirmed termination.
+
+### Worker broker lifecycle boundary
+
+`src/worker-broker.ts` adds an offline broker lifecycle core with per-attempt/per-fence workspace paths, a durable SQLite session journal, heartbeat-based lease validation, controller cancellation, Pi abort/shutdown, and a termination gate before result verification. It blocks new attempts while a prior process is orphaned and requires durable supervisor evidence to clear that gate after controller restart. Tests use in-memory mocks and a synthetic RPC subprocess. Workspace separation is defense-in-depth and is not an OS sandbox. A real cross-platform process supervisor, authenticated controller transport, network/filesystem isolation, and independent security review are still required before any live worker integration. The subprocess launcher takes an explicit environment and does not forward ambient variables. Gateway credential delivery is still blocked pending a reviewed design that prevents tool subprocesses from reading or exfiltrating the credential. Controller cancellation does not assert cancellation of external operations.
+
+### Spawned process supervision
+
+`src/pi-process.ts` adds a real subprocess boundary around Pi RPC using a direct executable invocation with `shell: false`, an explicit child environment (no implicit ambient variable inheritance), a broker-assigned working directory and session directory, and Unix process-group signalling. The mock subprocess suite verifies JSONL settlement and that a surviving child keeps shutdown unconfirmed until the whole process group exits. Windows launch fails closed because process-tree supervision is not implemented there. Process groups do not prevent a child from daemonizing or escaping, so this is still not an OS sandbox. No real Pi binary or inference was started.
+
+## Lease-scoped gateway proxy (offline prototype)
+
+`src/gateway-proxy.ts` starts a loopback-only OpenAI-compatible proxy for one task lease. Pi receives a random local bearer token. The upstream LLMTrack key is read only inside the proxy process and is never inserted into the Pi environment by this module. Each request must use the exact allowlisted model, carry an explicit output-token limit, fit the lease's request/output reservation, and pass a fresh controller-provided lease check. The exposed catalogue is filtered to that same model allowlist. The proxy makes no retries and reserves the requested allowance before forwarding, including failed or ambiguous calls. This prevents local automatic fallback and budget expansion.
+
+The prototype supports `GET /v1/models` and `POST /v1/chat/completions`, including streaming response pass-through. The approved gateway URL is supplied independently, redirects are rejected, and only HTTPS is accepted outside loopback test fixtures. Tests use a local mock HTTP gateway. They do not call LLMTrack or start inference. A downstream disconnect aborts the local upstream request and increments an uncertainty counter. This does **not** prove that LLMTrack or its provider stopped processing, so the reservation remains consumed and the operation must be reconciled conservatively. The current accounting is process-local and is not a durable ledger. It is not ready for restart-safe production budgets.
+
+This proxy is a credential boundary, not a security sandbox. A Pi shell subprocess could attempt direct network access or read other credentials available to its OS identity. Before real inference, a reviewed worker sandbox must restrict network egress to this proxy, isolate the agent filesystem and environment, and prevent access to unrelated credentials. Controller lease checks also need an authenticated, durable authority adapter. No live fleet configuration, provider, budget or harness is changed by this prototype.
+
+The lease ceiling here is measured in requested output tokens and request count only. It does not yet enforce input-token/context-window limits, per-model prices, dollar ceilings, rate limits, or LLMTrack credit state. Those checks must be derived from the durable model/route policy and connected to a restart-safe reservation ledger before the proxy can be used for inference. The offline tests establish the local credential boundary behavior, not complete inference-budget enforcement.
+
+### Pi configuration for a lease proxy
+
+`src/pi-proxy-config.ts` creates a unique temporary Pi agent directory under an existing trusted worker-state directory. It writes only `models.json`, using Pi's v1.11.0-compatible `openai-completions` custom provider schema and the proxy's local token. The directory and file are set to mode `0700` and `0600`, and the caller receives `PI_CODING_AGENT_DIR` for the spawned Pi process. Model IDs, context/output limits and per-million prices must come from verified route policy. The created directory must be removed after the Pi process has stopped. These permissions reduce accidental disclosure to other OS identities, though same-identity shell tools can still read the per-lease token and therefore depend on proxy-enforced caps. They do not provide network egress or filesystem sandboxing. Tests create a temporary config and never start Pi or inference.
+
+
+### Per-lease Pi worker composition
+
+`src/lease-pi-launcher.ts` composes proxy creation, temporary Pi config and an injected pinned RPC launcher for each lease/fence. It filters process variables to an explicit low-risk allowlist and rejects credential-like/unknown environment names rather than inheriting `process.env`. The local token is supplied by the temporary Pi agent directory, and the upstream LLMTrack key remains in the proxy callback. Config and proxy are torn down only after the process's exit promise resolves. If Pi termination cannot be confirmed, the caller must keep the lease resources alive and block a replacement worker. Failure before successful spawn cleans both resources. The tests use mock processes and a local mock gateway. They do not launch the Pi binary or call LLMTrack. This remains a composition primitive, not a validated canary or OS sandbox.
+
+### Durable inference reservations
+
+`src/inference-budget.ts` provides a separate local SQLite ledger for per-task/per-fence request and requested-output-token reservations. It is intended to be the proxy's `reserveOutput` callback. Provisioning is idempotent for identical route-policy values and rejects any change to a budget for the same lease fence. Reservations commit before the gateway request and are never refunded after failures or ambiguous outcomes. The ledger survives controller/proxy restarts and is local to the controller host. It still requires the caller to supply already approved limits and an authoritative lease-check callback. It does not infer or alter dollar budgets, prices, input/context limits, provider credits or rate limits. No inference is run by tests.
+
+### Composed Pi worker
+
+`src/pi-worker.ts` joins the pieces into one broker. For each lease it provisions the durable budget, clones the approved base commit into an attempt-only checkout, starts the lease proxy, and runs Pi inside an OS sandbox. `src/workspace.ts` then copies the worker's commit into the trusted repository as `refs/hc-attempts/*` without running hooks or commands from the worker's checkout.
+
+`src/sandbox.ts` uses `sandbox-exec` on macOS and Bubblewrap on Linux. The worker can write only to its checkout, session and lease directories, can read only system files and the listed runtime installs, and can connect only to its own lease proxy. A host without one of these tools is refused. The sandbox does not limit CPU, memory, disk or process count. It still needs an independent security review before real inference.
+
+Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
+
+`test/pi-worker.test.ts` runs a real Pi against a scripted local gateway, so it uses no inference. CI has no Pi install and skips it. Run it with `HC_TEST_PI_CLI=<pi>/dist/cli.js HC_TEST_PI_ROOT=<install root> npm test`.

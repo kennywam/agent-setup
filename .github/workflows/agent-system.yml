@@ -30,5 +30,10 @@ jobs:
           cache-dependency-path: v2/package-lock.json
       - run: npm ci
         working-directory: v2
+      - run: sudo apt-get update && sudo apt-get install -y bubblewrap
+      # Ubuntu blocks the unprivileged user namespaces that the worker sandbox needs.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm run check
         working-directory: v2
+        env:
+          HC_REQUIRE_SANDBOX: '1'

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { ControlPlane, type Lease, type NodeSpec } from '../src/control-plane.ts';
+import { ControlPlane, type ExternalOperationIdentity, type Lease, type NodeSpec } from '../src/control-plane.ts';
 
 const credentials = new WeakMap<ControlPlane, Map<string, ReturnType<ControlPlane['registerWorker']>>>();
 function claimFor(db: ControlPlane, workerId: string, stage: 'plan'|'implement'|'test'|'review'|'ci'|'authorize'|'merge', ttl: number) {
@@ -28,6 +28,11 @@ const graph: NodeSpec[] = [
   {id:'merge',stage:'merge',dependencies:['auth']},
 ];
 const ok = (evidenceRef:string) => ({kind:'success',evidenceRef} as const);
+const externalEffect: ExternalOperationIdentity = {
+  repositoryId:'kennywam/agent-setup', targetResource:'refs/heads/task-42',
+  operationType:'git-push', logicalActionId:'publish-candidate-42',
+};
+const requestHash='a'.repeat(64);
 
 test('DAG with independent checks, join, and explicit authorization gate', t => {
   const {db}=setup(t); db.submitGraph(graph);
@@ -137,6 +142,157 @@ test('graph submission is idempotent and rejects key reuse with different input'
   assert.deepEqual(db.list().map(row=>row.id),['a']);
 });
 
+test('external operation identity is stable across attempts and unresolved outcomes block redispatch',t=>{
+  const {db}=setup(t); db.submitGraph([{id:'publish',stage:'implement',maxAttempts:2}]);
+  const first=claimFor(db,'builder','implement',100)!;
+  const created=db.prepareExternalOperation(first,externalEffect,requestHash,{candidateSha:'a'.repeat(40)});
+  assert.equal(created.decision,'dispatch');
+  assert.equal(db.markExternalOperationInFlight(first,externalEffect),true);
+  assert.equal(db.markExternalOperationInFlight(first,externalEffect),false);
+  db.markExternalOperationUnknown(first,externalEffect,'connection_reset');
+  assert.throws(()=>db.finish(first,ok('worker-claims-push-finished')),/external operation that is not confirmed/);
+  assert.equal(db.finish(first,{kind:'failure',retryable:true}),'queued');
+
+  const second=claimFor(db,'builder','implement',100)!;
+  const unresolved=db.prepareExternalOperation(second,externalEffect,requestHash,{candidateSha:'a'.repeat(40)});
+  assert.equal(unresolved.operation.logicalKey,created.operation.logicalKey);
+  assert.equal(unresolved.decision,'reconcile');
+  assert.throws(()=>db.markExternalOperationInFlight(second,externalEffect),/stale operation authorization/);
+  assert.throws(()=>db.prepareExternalOperation(second,externalEffect,'b'.repeat(64)),/different request hash/);
+  const newerRevisionEffect={...externalEffect,logicalActionId:'publish-candidate-43'};
+  assert.equal(db.prepareExternalOperation(second,newerRevisionEffect,'c'.repeat(64),{candidateSha:'b'.repeat(40)}).decision,'reconcile');
+
+  db.resolveExternalOperation('publish',externalEffect,{
+    kind:'still_unknown',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'lookup-1',
+  });
+  assert.equal(db.prepareExternalOperation(second,externalEffect,requestHash).decision,'reconcile');
+  db.resolveExternalOperation('publish',externalEffect,{
+    kind:'request_absent_terminal',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'terminal-absence-1',
+  });
+  assert.equal(db.resolveExternalOperation('publish',externalEffect,{
+    kind:'superseded',verifierId:'controller',sourceSystem:'controller',evidenceRef:'candidate-replaced-1',
+  }).state,'superseded');
+  const newer=db.prepareExternalOperation(second,newerRevisionEffect,'c'.repeat(64),{candidateSha:'b'.repeat(40)});
+  assert.equal(newer.decision,'dispatch');
+  const retried=db.prepareExternalOperation(second,externalEffect,requestHash,{candidateSha:'a'.repeat(40)});
+  assert.equal(retried.operation.logicalKey,created.operation.logicalKey);
+  assert.equal(retried.operation.state,'superseded');
+  assert.equal(retried.decision,'terminal');
+  assert.equal(db.markExternalOperationInFlight(second,newerRevisionEffect),true);
+  assert.equal(db.externalOperation('publish',externalEffect)?.state,'superseded');
+  assert.equal(db.externalOperationEvents('publish',externalEffect).length,6);
+});
+
+test('confirmed external success is reused and a stale lease cannot change operation state',t=>{
+  const {db,advance}=setup(t); db.submitGraph([{id:'publish',stage:'implement'}]);
+  const lease=claimFor(db,'builder','implement',100)!;
+  const pending=db.prepareExternalOperation(lease,externalEffect,requestHash);
+  assert.equal(pending.decision,'dispatch');
+  db.markExternalOperationInFlight(lease,externalEffect);
+  advance(100);
+  assert.throws(()=>db.markExternalOperationUnknown(lease,externalEffect,'timeout'),/stale/);
+  const successor=claimFor(db,'builder','implement',100)!;
+  assert.equal(db.prepareExternalOperation(successor,externalEffect,requestHash).decision,'reconcile');
+  const resolved=db.resolveExternalOperation('publish',externalEffect,{
+    kind:'effect_found',verifierId:'reconciler',sourceSystem:'github',
+    evidenceRef:'remote-query-1',remoteReference:'push-commit-42',
+  });
+  assert.equal(resolved.state,'succeeded');
+  assert.equal(db.prepareExternalOperation(successor,externalEffect,requestHash).decision,'complete');
+  assert.equal(db.finish(successor,ok('verified-task-result')),'done');
+});
+
+test('terminal remote absence rearms the same logical effect without changing its key',t=>{
+  const {db}=setup(t); db.submitGraph([{id:'publish',stage:'implement',maxAttempts:2}]);
+  const first=claimFor(db,'builder','implement',100)!;
+  const prepared=db.prepareExternalOperation(first,externalEffect,requestHash);
+  db.markExternalOperationInFlight(first,externalEffect);
+  db.markExternalOperationUnknown(first,externalEffect,'connection_reset');
+  db.finish(first,{kind:'failure',retryable:true});
+  const second=claimFor(db,'builder','implement',100)!;
+  db.resolveExternalOperation('publish',externalEffect,{
+    kind:'request_absent_terminal',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'terminal-absence-2',
+  });
+  const retried=db.prepareExternalOperation(second,externalEffect,requestHash);
+  assert.equal(retried.decision,'dispatch');
+  assert.equal(retried.operation.logicalKey,prepared.operation.logicalKey);
+  assert.equal(retried.operation.attempt,2);
+  assert.equal(db.markExternalOperationInFlight(second,externalEffect),true);
+});
+
+test('two controller connections cannot authorize duplicate dispatch for one logical effect',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'agent-setup-operation-race-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'state.sqlite'), first=new ControlPlane(file,()=>1000), second=new ControlPlane(file,()=>1000);
+  t.after(()=>{ first.close(); second.close(); });
+  first.submitGraph([{id:'publish',stage:'implement'}]);
+  const lease=claimFor(first,'builder','implement',100)!;
+  assert.equal(first.prepareExternalOperation(lease,externalEffect,requestHash).decision,'dispatch');
+  assert.equal(second.prepareExternalOperation(lease,externalEffect,requestHash).decision,'reconcile');
+  assert.equal(first.markExternalOperationInFlight(lease,externalEffect),true);
+  assert.equal(second.markExternalOperationInFlight(lease,externalEffect),false);
+});
+
+test('in-flight operation survives controller restart and cannot be redispatched',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'agent-setup-operation-restart-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'state.sqlite');
+  const first=new ControlPlane(file,()=>1000);
+  first.submitGraph([{id:'publish',stage:'implement'}]);
+  const lease=claimFor(first,'builder','implement',100)!;
+  first.prepareExternalOperation(lease,externalEffect,requestHash);
+  first.markExternalOperationInFlight(lease,externalEffect);
+  first.close();
+
+  const restarted=new ControlPlane(file,()=>1050);
+  try {
+    const result=restarted.prepareExternalOperation(lease,externalEffect,requestHash);
+    assert.equal(result.decision,'reconcile');
+    assert.equal(result.operation.state,'in_flight');
+    assert.equal(restarted.markExternalOperationInFlight(lease,externalEffect),false);
+    assert.equal(restarted.resolveExternalOperation('publish',externalEffect,{
+      kind:'still_unknown',verifierId:'reconciler',sourceSystem:'github',evidenceRef:'restart-check-1',
+    }).state,'unknown_reconcile');
+  } finally { restarted.close(); }
+});
+
+test('cancellation fences worker writes but keeps an in-flight external effect unresolved',t=>{
+  const {db}=setup(t); db.submitGraph([{id:'publish',stage:'implement'}]);
+  const lease=claimFor(db,'builder','implement',100)!;
+  db.prepareExternalOperation(lease,externalEffect,requestHash);
+  db.markExternalOperationInFlight(lease,externalEffect);
+  assert.equal(db.cancel('publish'),'cancelled');
+  assert.throws(()=>db.markExternalOperationUnknown(lease,externalEffect,'timeout'),/stale/);
+  assert.equal(db.externalOperation('publish',externalEffect)?.state,'in_flight');
+  const resolved=db.resolveExternalOperation('publish',externalEffect,{
+    kind:'effect_found',verifierId:'reconciler',sourceSystem:'github',
+    evidenceRef:'remote-query-cancel-race',remoteReference:'push-commit-42',
+  });
+  assert.equal(resolved.state,'succeeded');
+  assert.equal(db.list()[0]?.status,'cancelled');
+});
+
+test('v3 operation-ledger migration preserves existing task and event data',t=>{
+  const dir=mkdtempSync(join(tmpdir(),'agent-setup-v3-upgrade-'));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'state.sqlite');
+  const initial=new ControlPlane(file,()=>1000);
+  initial.submitGraph([{id:'preserved',stage:'plan'}]);
+  initial.close();
+  const legacy=new DatabaseSync(file);
+  legacy.exec('DROP TABLE external_operation_events; DROP TABLE external_operations; PRAGMA user_version=3;');
+  legacy.close();
+
+  const upgraded=new ControlPlane(file,()=>1100);
+  try {
+    assert.equal(upgraded.list()[0]?.id,'preserved');
+    assert.deepEqual(upgraded.events().map(event=>event.event),['queued']);
+    const internal=(upgraded as unknown as {db:DatabaseSync}).db;
+    assert.equal((internal.prepare('PRAGMA user_version').get() as {user_version:number}).user_version,4);
+    assert.equal(internal.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='external_operations'").get()?.n,1);
+  } finally { upgraded.close(); }
+});
+
 test('cancellation invalidates an active lease and blocks dependent work',t=>{
   const {db}=setup(t);
   db.submitGraph([{id:'a',stage:'implement'},{id:'b',stage:'test',dependencies:['a']}]);
@@ -178,7 +334,7 @@ test('v1 upgrade preserves data and audit while revoking unauthenticated active 
       ['a','cancelled',2,null,null],['b','blocked',0,null,null],
     ]);
     assert.deepEqual(upgraded.events().map(event=>event.event),['queued','claimed','legacy_lease_revoked','dependency_blocked']);
-    assert.equal((upgraded as unknown as {db:DatabaseSync}).db.prepare('PRAGMA user_version').get()?.user_version,3);
+    assert.equal((upgraded as unknown as {db:DatabaseSync}).db.prepare('PRAGMA user_version').get()?.user_version,4);
     const legacyLease: Lease={taskId:'a',workerId:'worker',stage:'implement',fence:1,token,until:2000};
     assert.throws(()=>upgraded.finish(legacyLease,ok('late')),/stale/);
     assert.throws(()=>upgraded.heartbeat(legacyLease,100),/stale/);
@@ -209,6 +365,7 @@ test('v2 upgrade revokes old active leases and permits a newly authenticated cla
     const oldLease:Lease={taskId:'old',workerId:'legacy',stage:'review',fence:4,token,until:2000};
     assert.equal(upgraded.list()[0].status,'cancelled');
     assert.equal(upgraded.list()[0].fence,5);
+    assert.equal(((upgraded as unknown as {db:DatabaseSync}).db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version,4);
     assert.throws(()=>upgraded.finish(oldLease,ok('fake')),/stale/);
     assert.throws(()=>upgraded.heartbeat(oldLease,100),/stale/);
     const planner=upgraded.registerWorker('planner',['plan']);
