@@ -207,3 +207,19 @@ test("stale or unknown lease fences cannot produce evidence", (t) => {
     /lease fence is stale/,
   );
 });
+
+test("a later failed review or CI result withdraws merge authorization for the same revision", (t) => {
+  const { store, actor } = fixture(t);
+  const reviewer = actor("reviewer-a", "reviewer"),
+    second = actor("reviewer-b", "reviewer"),
+    ciActor = actor("ci-a", "ci"),
+    operator = actor("operator-a", "operator");
+  const review = record(store, reviewer, "review", "passed"),
+    ci = record(store, ciActor, "ci", "passed");
+  record(store, operator, "authorization", "passed", [review.evidenceId, ci.evidenceId]);
+  record(store, second, "review", "failed");
+  assert.throws(() => store.assertMergeAuthorized(taskId, repositoryId, revisionA), /unresolved failed/);
+  assert.throws(() => record(store, operator, "authorization", "passed", [review.evidenceId, ci.evidenceId]), /unresolved failed/);
+  record(store, second, "review", "passed");
+  assert.doesNotThrow(() => store.assertMergeAuthorized(taskId, repositoryId, revisionA));
+});

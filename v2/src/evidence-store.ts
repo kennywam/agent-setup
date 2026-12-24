@@ -330,6 +330,8 @@ export class EvidenceStore {
         throw new Error(
           "merge authorization requires passed review and CI evidence for this revision",
         );
+      if (input.evidenceType === "authorization")
+        this.assertNoUnresolvedFailure(taskId, repositoryId, revision);
       if (input.evidenceType === "authorization" && input.outcome !== "passed")
         throw new Error(
           "merge authorization can only record a passed decision",
@@ -438,6 +440,20 @@ export class EvidenceStore {
       createdAt: row.created_at,
     };
   }
+  /** Each verifier's latest result counts, so only that verifier can clear its own failure. */
+  private assertNoUnresolvedFailure(
+    taskId: string,
+    repositoryId: string,
+    revision: string,
+  ) {
+    const failed = this.db
+      .prepare(
+        `SELECT 1 AS found FROM evidence e WHERE task_id=? AND repository_id=? AND revision=? AND state='current' AND outcome='failed' AND evidence_type IN ('test','review','ci') AND NOT EXISTS (SELECT 1 FROM evidence n WHERE n.task_id=e.task_id AND n.repository_id=e.repository_id AND n.revision=e.revision AND n.evidence_type=e.evidence_type AND n.verifier_id=e.verifier_id AND n.state='current' AND n.rowid>e.rowid) LIMIT 1`,
+      )
+      .get(taskId, repositoryId, revision);
+    if (failed)
+      throw new Error("revision has an unresolved failed verification");
+  }
   assertMergeAuthorized(
     taskId: string,
     repositoryId: string,
@@ -453,6 +469,7 @@ export class EvidenceStore {
       .get(taskId, repositoryId) as { revision: string } | undefined;
     if (head?.revision !== revision)
       throw new Error("merge candidate is not the current task revision");
+    this.assertNoUnresolvedFailure(taskId, repositoryId, revision);
     const row = this.db
       .prepare(
         `SELECT evidence_id FROM evidence WHERE task_id=? AND repository_id=? AND revision=? AND evidence_type='authorization' AND outcome='passed' AND state='current' ORDER BY created_at DESC LIMIT 1`,
