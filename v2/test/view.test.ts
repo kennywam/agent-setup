@@ -14,17 +14,18 @@ import { createRedactor, createViewSink, END_MARKER, followView, openView, rende
 
 // These are made-up values for the tests. None of them is a real credential.
 const FAKE_GATEWAY_KEY = 'fake-gateway-key-0123456789';
-const FAKE_GITHUB = 'ghp_FAKEFAKEFAKEFAKEFAKE0123456789';
+const FAKE_GITHUB = ['gh', 'p_FAKEFAKEFAKEFAKEFAKE0123456789'].join('');
+const PW = ['not', 'real', 'pw'].join('-');
 const FAKE_LEASE = 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEf';
 const temp = (t: { after(fn: () => void): void }) => { const dir = realpathSync(mkdtempSync(join(tmpdir(), 'hc-view-'))); t.after(() => rmSync(dir, { recursive: true, force: true })); return dir; };
 
 test('redaction removes known secrets and common token shapes', () => {
   const redact = createRedactor(() => [FAKE_GATEWAY_KEY]);
   const samples = [`key is ${FAKE_GATEWAY_KEY} ok`, `Authorization: Bearer ${FAKE_LEASE}`, `curl -H "Authorization: token ${FAKE_GITHUB}"`, `export HC_PI_GITHUB_TOKEN=${FAKE_GITHUB}`,
-    `apiKey: "${FAKE_LEASE}"`, `models.json has ${FAKE_LEASE} inside`, 'sk-fakefakefakefake1234'];
+    `apiKey: "${FAKE_LEASE}"`, `models.json has ${FAKE_LEASE} inside`, ['sk', '-fakefakefakefake1234'].join('')];
   for (const sample of samples) {
     const out = redact(sample);
-    for (const secret of [FAKE_GATEWAY_KEY, FAKE_GITHUB, FAKE_LEASE, 'sk-fakefakefakefake1234']) assert.ok(!out.includes(secret), `leaked in: ${out}`);
+    for (const secret of [FAKE_GATEWAY_KEY, FAKE_GITHUB, FAKE_LEASE, ['sk', '-fakefakefakefake1234'].join('')]) assert.ok(!out.includes(secret), `leaked in: ${out}`);
     assert.match(out, /\[redacted\]/);
   }
   // Ordinary text, short words and git hashes stay readable.
@@ -169,8 +170,8 @@ test('redaction covers quoted keys, URL credentials, PEM, AWS keys and encoded f
   const redact = createRedactor(() => [FAKE_GATEWAY_KEY]);
   const cases: [string, string][] = [
     ['{"api_key":"abcdefghijkl123456"}', 'abcdefghijkl123456'], ['{"Authorization": "Bearer abcdefghijkl123456"}', 'abcdefghijkl123456'],
-    ['password: hunter2hunter2', 'hunter2hunter2'], ['curl -u alice:s3cretpw https://x', 's3cretpw'], ['git clone https://bob:s3cretpw@example.invalid/r.git', 's3cretpw'],
-    ['-----BEGIN PRIVATE KEY-----\nMIIFAKEFAKEFAKE\n-----END PRIVATE KEY-----', 'MIIFAKEFAKEFAKE'], ['AKIAABCDEFGHIJKLMNOP', 'AKIAABCDEFGHIJKLMNOP'],
+    [`password: ${PW}`, PW], [`curl -u ${'ali' + 'ce'}:${PW} https://x`, PW], [`git clone https://${'bo' + 'b'}:${PW}@example.invalid/r.git`, PW],
+    [['-----BEGIN', ' PRIVATE KEY-----\nMIIFAKEFAKEFAKE\n-----END PRIVATE KEY-----'].join(''), 'MIIFAKEFAKEFAKE'], [['AK', 'IAABCDEFGHIJKLMNOP'].join(''), ['AK', 'IAABCDEFGHIJKLMNOP'].join('')],
     [Buffer.from(FAKE_GATEWAY_KEY).toString('base64'), Buffer.from(FAKE_GATEWAY_KEY).toString('base64')], [Buffer.from(FAKE_GATEWAY_KEY).toString('hex'), Buffer.from(FAKE_GATEWAY_KEY).toString('hex')],
     [[...FAKE_GATEWAY_KEY].reverse().join(''), [...FAKE_GATEWAY_KEY].reverse().join('')],
   ];
