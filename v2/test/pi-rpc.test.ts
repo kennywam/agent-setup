@@ -76,3 +76,15 @@ test('malformed records reject pending requests and closed processes cannot acce
   await assert.rejects(pending, /Malformed Pi RPC record/);
   await assert.rejects(client.command('get_state'), /Malformed Pi RPC record/);
 });
+
+test('a broken stdin pipe and an endless record fail the client instead of crashing or growing without bound', async () => {
+  const child = new MockPi(); const client = new PiRpcClient(child as never);
+  const pending = client.command('get_state'); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(child.stdin.listenerCount('error') > 0, true);
+  child.stdin.emit('error', new Error('write EPIPE')); await assert.rejects(pending, /EPIPE/);
+  const flooded = new MockPi(); const other = new PiRpcClient(flooded as never);
+  const waiting = other.command('get_state'); const rejected = assert.rejects(waiting, /size limit/);
+  const block = Buffer.alloc(1024 * 1024, 97);
+  for (let i = 0; i < 17; i++) flooded.stdout.write(block);
+  await Promise.race([rejected, new Promise((_, no) => setTimeout(() => no(new Error('record was never bounded')), 1000).unref())]);
+});

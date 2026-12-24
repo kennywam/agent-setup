@@ -5,6 +5,7 @@ import { TextDecoder } from 'node:util';
 
 /** RPC contract verified against Pi coding-agent v1.11.0. */
 export const SUPPORTED_PI_RPC_VERSION = '1.11.0';
+const MAX_RECORD_CHARS = 16 * 1024 * 1024;
 export type PiRpcRecord = Record<string, unknown> & { type?: string; id?: string };
 export type PiRpcResponse = PiRpcRecord & { type: 'response'; success: boolean; command: string };
 export type PiRpcEvent = (record: PiRpcRecord) => void;
@@ -29,6 +30,7 @@ export class PiRpcClient {
     this.child = child; this.onEvent = onEvent;
     child.stdout.on('data', (chunk: Buffer) => this.consume(chunk));
     child.stdout.on('error', error => this.fail(error));
+    child.stdin.on('error', error => this.fail(error));
     child.stderr.on('data', () => { /* drain diagnostics without interpreting them as protocol records */ });
     child.once('error', error => this.fail(error));
     child.once('close', (code, signal) => {
@@ -51,6 +53,7 @@ export class PiRpcClient {
       this.buffered = this.buffered.slice(end + 1);
       if (line.endsWith('\r')) line = line.slice(0, -1);
       if (!line) continue;
+      if (line.length > MAX_RECORD_CHARS) { this.fail(new Error('Pi RPC record exceeds the size limit')); return; }
       let record: PiRpcRecord;
       try {
         const parsed: unknown = JSON.parse(line);
@@ -70,6 +73,7 @@ export class PiRpcClient {
         try { this.onEvent(record); } catch { /* observer failure must not stop draining Pi stdout */ }
       }
     }
+    if (this.buffered.length > MAX_RECORD_CHARS) { this.buffered = ''; this.fail(new Error('Pi RPC record exceeds the size limit')); }
   }
 
   private fail(error: Error) {
