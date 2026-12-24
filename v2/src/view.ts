@@ -14,7 +14,7 @@ import type { PiRpcRecord } from './pi-rpc.ts';
 
 export const TASK_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const END_MARKER = '--- end of view ---';
-const KEEP_LOGS = 50, MAX_LINE = 400, MAX_QUEUE = 500, MAX_FILE = 2 * 1024 * 1024;
+const HEARTBEAT_MS = 60_000, KEEP_LOGS = 50, MAX_LINE = 400, MAX_QUEUE = 500, MAX_FILE = 2 * 1024 * 1024;
 
 export const viewDirectory = (stateRoot: string) => join(stateRoot, 'view');
 export function viewPath(stateRoot: string, taskId: string) {
@@ -98,7 +98,7 @@ export type ViewSink = {
   end(): Promise<void>;
 };
 
-export type ViewOptions = { stateRoot: string; taskId: string; redact: (text: string) => string; log?: (line: string) => void; now?: () => Date };
+export type ViewOptions = { stateRoot: string; taskId: string; redact: (text: string) => string; log?: (line: string) => void; heartbeatMs?: number; now?: () => Date };
 
 /** A sink that writes redacted lines to the task's view file through a bounded queue. */
 export function createViewSink(options: ViewOptions): ViewSink {
@@ -138,6 +138,8 @@ export function createViewSink(options: ViewOptions): ViewSink {
     })();
     flushing = run; return run;
   };
+  // An idle worker must not make the viewer give up, so say so once a minute until the end.
+  const beat = setInterval(() => push('still working'), options.heartbeatMs ?? HEARTBEAT_MS); beat.unref();
   const push = (text: string) => {
     try {
       if (failed) return;
@@ -152,6 +154,7 @@ export function createViewSink(options: ViewOptions): ViewSink {
     line: push,
     event: record => { try { for (const text of renderEvent(record, options.redact)) push(text); } catch { /* a malformed event is skipped */ } },
     end: async () => {
+      clearInterval(beat);
       try { if (queue.length >= MAX_QUEUE) queue.shift(); queue.push(END_MARKER); void flush(); while (flushing) await flushing; } catch { /* best effort */ }
     },
   };

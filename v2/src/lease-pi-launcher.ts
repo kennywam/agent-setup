@@ -24,9 +24,9 @@ export type LeasePiLauncherOptions<TClient = unknown> = {
   modelMetadata: readonly PiProxyModel[];
   /** Explicit, allowlisted environment values. Never derived from process.env implicitly. */
   workerEnv: NodeJS.ProcessEnv;
-  /** Factory creates the existing pinned Pi RPC process launcher with this exact env. */
   /** Told the per-lease token so a read-only view can hide it. It must not throw or wait. */
   onLocalToken?(lease: PiLeaseIdentity, token: string): void;
+  /** Factory creates the existing pinned Pi RPC process launcher with this exact env. */
   createProcessLauncher(env: NodeJS.ProcessEnv, access: { proxyBaseUrl: string; agentDirectory: string }): PiProcessLauncher<TClient>;
 };
 

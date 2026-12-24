@@ -210,3 +210,9 @@ test('viewCommand is refused when the config path has spaces or shell characters
   assert.ok(loadConfig(good).viewCommand);
   assert.throws(() => loadConfig(bad), /viewCommand/);
 });
+
+test('an idle worker keeps writing a heartbeat line until the end, and none after', async t => {
+  const stateRoot = temp(t); const sink = createViewSink({ stateRoot, taskId: 'beat', redact: x => x, heartbeatMs: 20 });
+  sink.line('start'); await sleep(150); await sink.end(); const before = readFileSync(viewPath(stateRoot, 'beat'), 'utf8'); await sleep(100);
+  assert.ok((before.match(/still working/g) ?? []).length >= 2); assert.equal(readFileSync(viewPath(stateRoot, 'beat'), 'utf8'), before);
+});
