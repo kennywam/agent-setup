@@ -7,7 +7,7 @@ import type { InferenceBudgetLedger } from './inference-budget.ts';
 import { createLeasePiProcessLauncher } from './lease-pi-launcher.ts';
 import { createPiProcessLauncher } from './pi-process.ts';
 import type { PiProxyModel } from './pi-proxy-config.ts';
-import { SUPPORTED_PI_RPC_VERSION } from './pi-rpc.ts';
+import { SUPPORTED_PI_RPC_VERSION, type PiRpcEvent } from './pi-rpc.ts';
 import type { ResourceLimits } from './resource-limits.ts';
 import { confine } from './sandbox.ts';
 import { PiWorkerBroker, type BrokerJournal, type WorkerVerifier } from './worker-broker.ts';
@@ -31,6 +31,10 @@ export type PiWorkerOptions = {
   /** The trusted repository and base commit for a lease. */
   source(lease: Lease): { repository: string; revision: string };
   verify: WorkerVerifier;
+  /** Optional read-only observer of the worker's events. It is called with the lease and must not throw or wait. */
+  observe?(lease: Lease): PiRpcEvent | undefined;
+  /** Receives the per-lease token so the view can redact it. */
+  onLocalToken?(lease: Lease, token: string): void;
   leaseTtlMs?: number;
   heartbeatEveryMs?: number;
   maxRuntimeMs?: number;
@@ -54,6 +58,8 @@ export async function createPiWorkerBroker(options: PiWorkerOptions): Promise<Pi
     const { repository, revision } = options.source(input.lease);
     options.budget.provision({ taskId: input.lease.taskId, fence: input.lease.fence, ...limits });
     const checkout = checkoutPath(input.cwd);
+    let observer: PiRpcEvent | undefined;
+    try { observer = options.observe?.(input.lease); } catch { observer = undefined; }
     await prepareWorkspace(repository, revision, checkout);
     const launch = createLeasePiProcessLauncher({
       privateStateDirectory: () => leases,
@@ -63,9 +69,10 @@ export async function createPiWorkerBroker(options: PiWorkerOptions): Promise<Pi
         reserveOutput: (taskId, fence, tokens) => options.budget.reserve(taskId, fence, tokens),
       }),
       modelMetadata: [model],
+      onLocalToken: options.onLocalToken,
       workerEnv: options.workerEnv,
       createProcessLauncher: (env, access) => createPiProcessLauncher({
-        executable, executableArgs: [...prefix, ...PI_ARGS, '--provider', 'hc-lease-proxy', '--model', model.id],
+        executable, executableArgs: [...prefix, ...PI_ARGS, '--provider', 'hc-lease-proxy', '--model', model.id], onEvent: observer,
         env: { ...env, HOME: access.agentDirectory, TMPDIR: access.agentDirectory },
         sandbox: command => confine(command, { proxyBaseUrl: access.proxyBaseUrl, readOnly: options.runtimePaths, writable: [access.agentDirectory], limits: options.limits }),
       }),

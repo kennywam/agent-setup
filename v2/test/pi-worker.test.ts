@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
@@ -13,6 +13,7 @@ import { checkoutPath, createPiWorkerBroker } from '../src/pi-worker.ts';
 import { sandboxAvailable } from '../src/sandbox.ts';
 import { BrokerJournal } from '../src/worker-broker.ts';
 import { collectCandidate } from '../src/workspace.ts';
+import { createRedactor, createViewSink, viewPath } from '../src/view.ts';
 
 /** Path to Pi's cli.js. The gateway below is a local script, so this never runs inference. */
 const piCli = process.env.HC_TEST_PI_CLI;
@@ -49,13 +50,14 @@ test('real Pi commits through the sandbox, lease proxy, budget and evidence chai
   control.submitGraph([{ id: 'task-1', stage: 'implement' }]); const lease = control.claim(worker, 'implement', 30_000)!;
 
   let candidate = '';
+  const view = createViewSink({ stateRoot: root, taskId: 'task-1', redact: createRedactor(() => ['upstream-secret-marker']) });
   const broker = await createPiWorkerBroker({ control, journal, budget, stateRoot: join(root, 'state'),
     piCommand: [process.execPath, piCli!], runtimePaths: [dirname(dirname(realpathSync(process.execPath))), process.env.HC_TEST_PI_ROOT ?? dirname(dirname(realpathSync(piCli!)))],
     workerEnv: { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, LANG: 'C.UTF-8' },
     gatewayUrl: `http://127.0.0.1:${(gateway.address() as { port: number }).port}/v1`, upstreamKey: () => 'upstream-secret-marker',
     route: () => ({ model: { id: 'test/model', name: 'Test', contextWindow: 32768, maxTokens: 4096, costPerMillion: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
       maxRequests: 5, maxOutputTokens: 5000, maxOutputTokensPerRequest: 1000 }),
-    source: () => ({ repository: source, revision: base }), maxRuntimeMs: 45_000,
+    source: () => ({ repository: source, revision: base }), maxRuntimeMs: 45_000, observe: () => view.event,
     verify: async (current, attemptPath) => {
       candidate = await collectCandidate(checkoutPath(attemptPath), source, base, `refs/hc-attempts/${current.taskId}-${current.fence}`);
       evidence.setTaskRevision(current.taskId, 'local/source', candidate, controller);
@@ -73,4 +75,8 @@ test('real Pi commits through the sandbox, lease proxy, budget and evidence chai
   assert.deepEqual(readdirSync(join(root, 'state', 'leases')), []);
   assert.throws(() => execFileSync('grep', ['-rlE', 'upstream-secret-marker', join(root, 'state')], { stdio: 'pipe' }));
   assert.ok(existsSync(join(root, 'state', 'attempts')));
+  await view.end();
+  const shown = readFileSync(viewPath(root, 'task-1'), 'utf8');
+  assert.match(shown, /tool bash: .*change value/); assert.match(shown, /model: done/); assert.ok(!shown.includes('upstream-secret-marker'));
+  if (process.env.HC_VIEW_SAVE) writeFileSync(process.env.HC_VIEW_SAVE, shown);
 });

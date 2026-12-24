@@ -5,6 +5,7 @@ import { loadConfig } from '../src/controller-config.ts';
 import { startController } from '../src/controller.ts';
 import { GitHub } from '../src/github.ts';
 import { JobStore } from '../src/job-store.ts';
+import { followView, TASK_ID } from '../src/view.ts';
 
 const USAGE = `hc-pi - run coding tasks with sandboxed Pi workers
 
@@ -13,6 +14,7 @@ const USAGE = `hc-pi - run coding tasks with sandboxed Pi workers
   hc-pi status [--json]               controller and task state
   hc-pi show <id>                     one task, with its last error
   hc-pi cancel <id>                   stop a task; its worker is killed within seconds
+  hc-pi view <id>                     follow what a task's worker is doing (read-only; Ctrl+C to leave)
   hc-pi pause | resume                stop or start handing out new tasks; running tasks continue
 
 Every command needs --config FILE or HC_PI_CONFIG.`;
@@ -28,9 +30,14 @@ async function main() {
   if (command === 'serve') {
     const secret = (name: string) => { const value = process.env[name]; if (!value) throw new Error(`environment variable ${name} is not set`); return value; };
     const gatewayKey = secret(config.gatewayKeyEnv), token = config.githubTokenEnv ? secret(config.githubTokenEnv) : null;
-    const controller = await startController(config, { gatewayKey: () => gatewayKey, github: token ? new GitHub({ token: () => token }) : null }, line => console.log(`${new Date().toISOString()} ${line}`));
+    const controller = await startController(config, { gatewayKey: () => gatewayKey, github: token ? new GitHub({ token: () => token }) : null, redact: () => token ? [token] : [] }, line => console.log(`${new Date().toISOString()} ${line}`));
     for (const signal of ['SIGINT', 'SIGTERM'] as const) process.once(signal, () => { console.log('stopping workers'); void controller.stop(); });
     return controller.done;
+  }
+  if (command === 'view') {
+    if (!id || !TASK_ID.test(id)) throw new Error('view needs a task ID');
+    if (!await followView(config.stateRoot, id, text => process.stdout.write(text))) throw new Error(`no view for ${id}, or it stopped without finishing`);
+    return;
   }
   const jobs = new JobStore(config.stateRoot);
   try {
