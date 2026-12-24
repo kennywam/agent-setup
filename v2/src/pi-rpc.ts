@@ -23,6 +23,8 @@ export class PiRpcClient {
   private readonly settledWaiters = new Set<() => void>();
   private ended = false;
   private failure: Error | undefined;
+  /** Set while the latest model reply is an error. Pi still settles normally after one. */
+  private modelError: string | null = null;
   private readonly child: ChildProcessWithoutNullStreams;
   private readonly onEvent: PiRpcEvent;
 
@@ -69,6 +71,8 @@ export class PiRpcClient {
           else pending.reject(new PiRpcError(typeof record.error === 'string' ? record.error : 'Pi RPC command failed', record));
         }
       } else {
+        const message = record.type === 'message_end' ? record.message as { role?: unknown; stopReason?: unknown; errorMessage?: unknown } | undefined : undefined;
+        if (message?.role === 'assistant') this.modelError = message.stopReason === 'error' ? String(message.errorMessage ?? 'unknown error').slice(0, 500) : null;
         if (record.type === 'agent_settled') this.resolveSettled();
         try { this.onEvent(record); } catch { /* observer failure must not stop draining Pi stdout */ }
       }
@@ -119,6 +123,7 @@ export class PiRpcClient {
       if (data?.disposition === 'handled') return response;
       if (!settled) await idle;
       if (this.failure) throw this.failure;
+      if (this.modelError !== null) throw new PiRpcError(`model request failed: ${this.modelError}`);
       return response;
     } finally { this.settledWaiters.delete(wake); }
   }

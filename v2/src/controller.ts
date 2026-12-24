@@ -125,6 +125,8 @@ export async function startController(config: ControllerConfig, secrets: { gatew
       // The lease expires by itself; the task is then retried or failed by its attempt limit.
       const message = error instanceof Error ? error.message : 'worker failed';
       jobs.failed(lease.taskId, message); log(`${lease.taskId}: attempt ${attempt} stopped: ${message}`);
+      // A rejected key or empty balance fails every task, so stop handing out work instead of using up attempts.
+      if (/^model request failed: 40[123]\b/.test(message)) { jobs.set('paused', '1'); log('paused: the gateway refused access or credit; fix it, then run "hc-pi resume"'); }
     } finally { clearInterval(keepAlive); }
   };
   let stopping = false;

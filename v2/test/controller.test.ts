@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ControlPlane } from '../src/control-plane.ts';
 import { sandboxAvailable } from '../src/sandbox.ts';
 
 const skip = sandboxAvailable() || process.env.HC_REQUIRE_SANDBOX === '1' ? false : 'no enforceable sandbox on this host';
@@ -19,6 +21,7 @@ process.stdin.on('data',d=>{raw+=d;let i;while((i=raw.indexOf('\\n'))>=0){const 
 process.stdin.on('end',()=>{if(!hang)process.exit()});let hang=false;
 function work(prompt){const m=prompt.split('Task:')[1];const write=/write (\\w+)/.exec(m);
  if(/hang/.test(m)){hang=true;setInterval(()=>{},1000);return}
+ if(/broke/.test(m)){say({type:'message_end',message:{role:'assistant',stopReason:'error',errorMessage:'402: more credits needed'}});return say({type:'agent_settled'})}
  if(write){fs.writeFileSync('value.txt',write[1]);cp.execFileSync('git',['commit','-qam','feat: write value'])}
  say({type:'agent_settled'})}`;
 
@@ -36,6 +39,8 @@ function fixture(t: TestContext) {
   writeFileSync(configPath, JSON.stringify(config));
   const env = { PATH: process.env.PATH, HOME: process.env.HOME, HC_PI_CONFIG: configPath, TEST_GATEWAY_KEY: 'gateway-key-marker' };
   const command = (...args: string[]) => { const result = spawnSync(process.execPath, [cli, ...args], { env, encoding: 'utf8' }); return { code: result.status, out: result.stdout.trim(), err: result.stderr.trim() }; };
+  /** Resolves to the error output. */
+  const background = async (...args: string[]) => { const child = spawn(process.execPath, [cli, ...args], { env }); let err = ''; child.stderr.on('data', chunk => err += chunk); await once(child, 'close'); return err; };
   const status = () => JSON.parse(command('status', '--json').out) as { controller: string; paused: boolean; tasks: { taskId: string; status: string; attempts: number; candidate: string | null; error: string | null }[] };
   const started: ChildProcess[] = [];
   const serve = async () => {
@@ -50,7 +55,7 @@ function fixture(t: TestContext) {
   const task = (id: string) => status().tasks.find(item => item.taskId === id)!;
   /** Only processes whose command line names this test's attempt directories. */
   const workers = () => execFileSync('/bin/ps', ['-axww', '-o', 'args='], { encoding: 'utf8', maxBuffer: 32 << 20 }).split('\n').filter(line => line.includes(join(stateRoot, 'attempts'))).length;
-  return { git, command, status, serve, submit, task, workers };
+  return { root, stateRoot, git, command, background, status, serve, submit, task, workers };
 }
 async function until(check: () => unknown, detail: () => string, ms = 20_000) {
   for (const end = Date.now() + ms; !check();) { if (Date.now() > end) assert.fail(`timed out: ${detail()}`); await new Promise(resolve => setTimeout(resolve, 100)); }
@@ -90,6 +95,22 @@ test('a stopped controller ends its workers and keeps the task for the next star
   await until(() => f.workers() > 0, first.log); first.child.kill('SIGTERM'); await first.closed;
   assert.equal(first.child.exitCode, 0, first.log()); assert.equal(f.workers(), 0); assert.equal(f.status().controller, 'stopped');
   const second = await f.serve(); await until(() => f.task('stuck').attempts === 2, second.log);
+});
+
+test('a refused model request is reported and pauses new work', { skip }, async t => {
+  const f = fixture(t); f.submit('unpaid', 'broke'); const controller = await f.serve();
+  await until(() => f.status().paused, controller.log); assert.match(f.task('unpaid').error!, /model request failed: 402: more credits needed/);
+  await until(() => f.task('unpaid').status === 'queued', controller.log); assert.equal(f.task('unpaid').attempts, 1);
+});
+
+test('two processes can create the state folder at the same moment', async t => {
+  const f = fixture(t), template = join(f.root, 'template.sqlite'); new ControlPlane(template).close();
+  const source = new DatabaseSync(template), schema = (source.prepare('SELECT sql FROM sqlite_master WHERE sql IS NOT NULL').all() as { sql: string }[]).map(row => row.sql).join(';\n'); source.close();
+  mkdirSync(f.stateRoot); const first = new DatabaseSync(join(f.stateRoot, 'control.sqlite')); first.exec('PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;');
+  // The command reads an empty database, then waits for the lock while the first process creates the schema.
+  const second = f.background('submit', 'one', '--project', 'demo', '--model', 'test', '--title', 'x', '--prompt', 'x');
+  await new Promise(resolve => setTimeout(resolve, 1500)); first.exec(`${schema}; PRAGMA user_version=4; COMMIT;`); first.close();
+  assert.equal(await second, ''); assert.equal(f.status().tasks.length, 1);
 });
 
 test('commands refuse unknown or conflicting work', t => {
