@@ -145,6 +145,16 @@ The lease ceiling here is measured in requested output tokens and request count 
 
 `src/verify.ts` runs the operator's checks on the exact collected commit. Each check gets a fresh checkout and a sandbox with no network, so dependencies must already be installed offline or listed in `readOnly`. Use it inside the broker's `verify` step: a project's tests run the worker's code, so they must never run directly on the host.
 
+### GitHub delivery
+
+`src/delivery.ts` connects finished work to GitHub through the operation ledger. `createPublishingVerifier` is the broker's `verify` step: it collects the commit, runs the sandboxed checks, records test evidence, pushes the exact commit to an `hc/*` branch and opens one pull request. `mergeAuthorized` merges a revision that has current review, CI and authorization evidence, using a `merge`-stage lease.
+
+- The GitHub token stays in the controller. Workers and checks never receive it.
+- Pushes are fast-forward only. A candidate with any commit that touches `.github/` is refused, because CI could run it with the repository's secrets.
+- After an unanswered request, "not found" is trusted only once the request can no longer take effect (`settleMs`, two minutes by default).
+- Merging needs an active GitHub ruleset on the base branch with required status checks, "require branches to be up to date" on, and no bypass for the token. Classic branch protection is not enough, because its settings are not readable without admin access. Without such a ruleset, merge by hand.
+- If the controller dies between the push and the end of the task, the next attempt starts from the old base, so its push is rejected and the task needs a person. Nothing is overwritten.
+
 Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
 
 `test/pi-worker.test.ts` runs a real Pi against a scripted local gateway, so it uses no inference. CI has no Pi install and skips it. Run it with `HC_TEST_PI_CLI=<pi>/dist/cli.js HC_TEST_PI_ROOT=<install root> npm test`.

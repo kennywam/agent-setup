@@ -36,6 +36,8 @@ export type RemoteOperationAdapter = {
     logicalKey: string;
     requestHash: string;
     identity: ExternalOperationIdentity;
+    /** When the unresolved request may have been sent, or null if it never was. */
+    dispatchedAt: number | null;
   }): Promise<RemoteOperationResult>;
   dispatch(input: {
     logicalKey: string;
@@ -159,6 +161,10 @@ export class ExternalOperationRunner {
         logicalKey: prepared.operation.logicalKey,
         requestHash: prepared.operation.requestHash,
         identity,
+        dispatchedAt:
+          prepared.operation.state === "prepared"
+            ? null
+            : this.control.externalOperationDispatchedAt(taskId, identity),
       });
       const operation = this.resolve(taskId, identity, observed);
       const requested =

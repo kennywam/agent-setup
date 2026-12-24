@@ -456,6 +456,12 @@ export class ControlPlane {
     return row ? operationView(row) : null;
   }
 
+  externalOperationDispatchedAt(taskId: string, identity: ExternalOperationIdentity): number | null {
+    const normalized=operationIdentity(taskId,identity);
+    return (this.db.prepare("SELECT MAX(at) AS at FROM external_operation_events WHERE logical_key=? AND event='dispatch_committed'")
+      .get(normalized.logicalKey) as {at:number|null}).at;
+  }
+
   externalOperationEvents(taskId: string, identity: ExternalOperationIdentity) {
     const normalized=operationIdentity(taskId,identity);
     return this.db.prepare(`SELECT seq,event,attempt,fence,at,verifier_id,source_system,evidence_ref
