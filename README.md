@@ -123,3 +123,9 @@ python3 -m unittest discover -s tests -q && bash tests/agent-task-test "$PWD/bin
 
 All tests use temporary directories and a fake `hc`. The zsh watcher tests are skipped without zsh
 (`AGENT_BUS_TEST_ZSH=/path/to/zsh` to point at one).
+
+### V2 model command
+
+`v2/bin/hc-v2-models.ts` is the V2 model registry CLI. `list --state-db PATH` is local-only. `sync --state-db PATH --policy-file PATH --key-env LLMTRACK_API_KEY --approved-gateway-url https://gateway.example/v1` performs only the read-only model catalogue request. The policy file supplies model IDs, route identity, pricing class, output limit and budget class. The separately supplied approved URL must exactly match its LLMTrack endpoint. Do not place credentials in the policy file or CLI arguments. The command does not invoke inference.
+
+This CLI is not installed or wired as a subcommand inside the `hc` binary. Herdr Core's repository rules keep provider-specific model policy out of its terminal runtime. A future agent-setup operator wrapper can expose this command while leaving HC/Herdr as the operator surface. No live command path or installation was changed in this batch.
