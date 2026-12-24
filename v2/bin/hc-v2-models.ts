@@ -105,13 +105,10 @@ export async function runModelCli(
       );
       return { exitCode: 0, state };
     } catch (error) {
-      const info =
-        error instanceof GatewayRequestError
-          ? error.info
-          : { status: 502, source: "gateway" as const };
-      const state = registry.markRefreshFailed(info);
+      if (!(error instanceof GatewayRequestError)) throw error;
+      const state = registry.markRefreshFailed(error.info);
       context.stdout.write(
-        `${JSON.stringify({ status: "refresh_failed", failure: state.models[0]?.failure ?? "gateway_error", ...state })}\n`,
+        `${JSON.stringify({ status: "refresh_failed", failure: classifyGatewayFailure(error.info), ...state })}\n`,
       );
       return { exitCode: 2, state };
     }

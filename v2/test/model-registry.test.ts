@@ -242,3 +242,16 @@ test("failed probe is never carried forward as verification evidence", (t) => {
   assert.equal(refreshed.models[0]?.state, "untested");
   assert.equal(refreshed.models[0]?.evidenceRef, null);
 });
+
+test("one failed catalogue refresh does not discard still-valid verification evidence", (t) => {
+  const { registry } = setup(t);
+  registry.refresh({ modelIds: [policy.id], fetchedAt: 9000 }, [policy]);
+  registry.verify(policy.id, policy, () => ({ ok: true, capabilities: caps, evidenceRef: "gateway-test:abc123" }));
+  const failed = registry.markRefreshFailed({ status: 503, source: "gateway" });
+  assert.equal(failed.models[0]?.state, "stale");
+  assert.equal(failed.models[0]?.failure, "gateway_error");
+  assert.throws(() => registry.selectExact(policy.id, [policy.id], policy), /not currently verified/);
+  const recovered = registry.refresh({ modelIds: [policy.id], fetchedAt: 9500 }, [policy]);
+  assert.equal(recovered.models[0]?.state, "verified");
+  assert.equal(recovered.models[0]?.failure, null);
+});

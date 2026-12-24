@@ -314,15 +314,22 @@ export class ModelRegistry {
       updated_at: number;
     }[];
     const cutoff = this.clock() - this.staleAfterMs;
+    const refreshFailure = (
+      this.db
+        .prepare("SELECT value FROM registry_meta WHERE key='refresh_failure'")
+        .get() as { value: ModelFailure } | undefined
+    )?.value;
     return {
       lastGoodAt: last ? Number(last.value) : null,
       models: rows.map((r) => ({
         id: r.id,
         state:
-          r.evidence_at !== null && r.evidence_at < cutoff ? "stale" : r.state,
+          refreshFailure || (r.evidence_at !== null && r.evidence_at < cutoff)
+            ? "stale"
+            : r.state,
         pricing: r.pricing,
         capabilities: JSON.parse(r.capabilities_json) as ModelCapabilities,
-        failure: r.failure,
+        failure: refreshFailure ?? r.failure,
         evidenceAt: r.evidence_at,
         evidenceRef: r.evidence_ref,
         policyFingerprint: r.policy_fingerprint,
@@ -413,6 +420,9 @@ export class ModelRegistry {
           "INSERT INTO registry_meta(key,value) VALUES('last_good_at',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         )
         .run(String(catalogue.fetchedAt));
+      this.db
+        .prepare("DELETE FROM registry_meta WHERE key='refresh_failure'")
+        .run();
       this.db.exec("COMMIT;");
     } catch (e) {
       this.db.exec("ROLLBACK;");
@@ -424,18 +434,18 @@ export class ModelRegistry {
     try {
       return this.refresh(await client.listModels(), configured);
     } catch (error) {
-      const info =
-        error instanceof GatewayRequestError
-          ? error.info
-          : { status: null, source: "network" as const };
-      return this.markRefreshFailed(info);
+      if (!(error instanceof GatewayRequestError)) throw error;
+      return this.markRefreshFailed(error.info);
     }
   }
   markRefreshFailed(error: GatewayErrorInfo) {
     const failure = classifyGatewayFailure(error);
+    // Kept apart from the model rows so one outage does not erase paid verification evidence.
     this.db
-      .prepare("UPDATE models SET state='stale',failure=?,updated_at=?")
-      .run(failure, this.clock());
+      .prepare(
+        "INSERT INTO registry_meta(key,value) VALUES('refresh_failure',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+      )
+      .run(failure);
     return this.getState();
   }
   verify(
