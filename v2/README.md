@@ -169,3 +169,12 @@ The lease ceiling here is measured in requested output tokens and request count 
 Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
 
 `test/pi-worker.test.ts` runs a real Pi against a scripted local gateway, so it uses no inference. CI has no Pi install and skips it. Run it with `HC_TEST_PI_CLI=<pi>/dist/cli.js HC_TEST_PI_ROOT=<install root> npm test`.
+
+## Read-only worker view (hc-pi)
+
+`hc-pi view <task>` shows what a running worker does: status, tool calls, model replies and check results. The controller renders Pi's typed events into one text file per task, `<stateRoot>/view/<task>.log` (mode 0600). The viewer only reads that file, so it has no way to steer Pi, and the file is not in any mount of the worker's sandbox.
+
+- Best effort: writing is queued (500 lines, 2 MB) and never awaited; any error is swallowed and logged once, and the task carries on.
+- Redaction runs before anything is queued: the gateway key, the GitHub token and token-shaped text (Bearer/token values, `ghp_`, `sk-`, `*_KEY=`/`*_TOKEN=` assignments, per-lease tokens).
+- Optional config `viewCommand`, for example `["hc","run","--bg","hc-pi view {task}"]`, is run without a shell when an attempt starts; `{task}` is validated against the task ID pattern. Without it nothing opens by itself.
+- Replay without any worker: `node v2/bin/hc-pi-view-demo.ts [ms-per-step]`.

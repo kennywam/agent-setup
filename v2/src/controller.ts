@@ -14,6 +14,7 @@ import { InferenceBudgetLedger } from './inference-budget.ts';
 import { JobStore } from './job-store.ts';
 import { createPiWorkerBroker } from './pi-worker.ts';
 import { sandboxAvailable } from './sandbox.ts';
+import { createRedactor, createViewSink, openView, type ViewSink } from './view.ts';
 import { BrokerJournal, type SessionRecord, type TerminationEvidence } from './worker-broker.ts';
 
 const run = promisify(execFile);
@@ -47,7 +48,7 @@ function groupExists(pid: number, leaderOnly = false) {
 export type Controller = { stop(): Promise<void>; done: Promise<void> };
 
 /** Run queued tasks until stopped. One controller per state directory. */
-export async function startController(config: ControllerConfig, secrets: { gatewayKey(): string; github: GitHub | null }, log: (line: string) => void = () => {}): Promise<Controller> {
+export async function startController(config: ControllerConfig, secrets: { gatewayKey(): string; github: GitHub | null; /** Extra secret values the view must never show. */ redact?: () => readonly string[] }, log: (line: string) => void = () => {}): Promise<Controller> {
   if (!sandboxAvailable()) throw new Error('this host cannot confine workers');
   mkdirSync(config.stateRoot, { recursive: true, mode: 0o700 });
   // The operating system releases this lock when the process dies.
@@ -62,6 +63,9 @@ export async function startController(config: ControllerConfig, secrets: { gatew
   const checksRoot = join(config.stateRoot, 'checks');
   mkdirSync(checksRoot, { recursive: true, mode: 0o700 });
   const env = { PATH: config.path, LANG: 'C.UTF-8' };
+  const redact = createRedactor(() => [secrets.gatewayKey(), ...(secrets.redact?.() ?? [])]);
+  const views = new Map<string, ViewSink>();
+  const viewOf = (taskId: string) => views.get(taskId);
   const jobOf = (lease: Lease) => jobs.job(lease.taskId), projectOf = (lease: Lease) => config.projects[jobOf(lease).project]!;
 
   const verify = createPublishingVerifier({
@@ -74,6 +78,9 @@ export async function startController(config: ControllerConfig, secrets: { gatew
         title: job.title, body: `Written by a Pi worker (${config.models[job.model]!.id}) for task \`${job.taskId}\`.\n\nChecks passed on this commit: ${project.checks.map(check => check.name).join(', ')}.\n\nNot reviewed yet.` };
     },
     onVerified: (lease, result) => {
+      const view = viewOf(lease.taskId);
+      if (!result.pullRequest) for (const check of result.checks) view?.line(`check ${check.name}: ${check.passed ? 'passed' : `FAILED${check.reason ? ` (${check.reason})` : ''}`}${check.passed ? '' : ` ${check.output.slice(-300)}`}`);
+      else view?.line(`pull request ${result.pullRequest}`);
       jobs.verified(lease.taskId, result.candidate, result.pullRequest);
       const failed = result.checks.find(check => !check.passed);
       if (failed) jobs.failed(lease.taskId, `check "${failed.name}" failed: ${failed.reason ?? `exit ${failed.exitCode}`}\n${failed.output.slice(-1500)}`);
@@ -85,6 +92,7 @@ export async function startController(config: ControllerConfig, secrets: { gatew
     gatewayUrl: config.gatewayUrl, upstreamKey: secrets.gatewayKey,
     route: lease => { const { maxRequests, maxOutputTokens, maxOutputTokensPerRequest, ...model } = config.models[jobOf(lease).model]!; return { model, maxRequests, maxOutputTokens, maxOutputTokensPerRequest }; },
     source: lease => ({ repository: projectOf(lease).repository, revision: jobOf(lease).baseRevision! }),
+    observe: lease => viewOf(lease.taskId)?.event,
     verify: async (lease, attemptPath) => {
       try { return await verify(lease, attemptPath); }
       catch (error) {
@@ -117,17 +125,27 @@ export async function startController(config: ControllerConfig, secrets: { gatew
       const base = project.github ? await secrets.github!.fetchBase(project.repository, project.github, project.baseBranch)
         : (await run('git', ['-C', project.repository, 'rev-parse', '--verify', `refs/heads/${project.baseBranch}^{commit}`])).stdout.trim();
       jobs.start(lease.taskId, base);
+      const view = createViewSink({ stateRoot: config.stateRoot, taskId: lease.taskId, redact, log });
+      views.set(lease.taskId, view);
+      view.line(`attempt ${attempt} started with ${config.models[job.model]!.id}: ${job.title}`);
+      openView(config.viewCommand, lease.taskId, log);
       log(`${lease.taskId}: attempt ${attempt} started with ${config.models[job.model]!.id}`);
       const { outcome } = await broker.run(lease, attempt, RULES + job.prompt);
       const { pullRequest, error } = jobOf(lease);
+      viewOf(lease.taskId)?.line(outcome.kind === 'success' ? 'task done' : `task failed: ${error?.split('\n')[0] ?? 'unknown'}`);
       log(`${lease.taskId}: ${outcome.kind === 'success' ? `done${pullRequest ? `, pull request ${pullRequest}` : ''}` : `failed: ${error?.split('\n')[0]}`}`);
     } catch (error) {
       // The lease expires by itself; the task is then retried or failed by its attempt limit.
       const message = error instanceof Error ? error.message : 'worker failed';
       jobs.failed(lease.taskId, message); log(`${lease.taskId}: attempt ${attempt} stopped: ${message}`);
+      viewOf(lease.taskId)?.line(`attempt stopped: ${message}`);
       // A rejected key or empty balance fails every task, so stop handing out work instead of using up attempts.
       if (/^model request failed: 40[123]\b/.test(message)) { jobs.set('paused', '1'); log('paused: the gateway refused access or credit; fix it, then run "hc-pi resume"'); }
-    } finally { clearInterval(keepAlive); }
+    } finally {
+      clearInterval(keepAlive);
+      const view = views.get(lease.taskId); views.delete(lease.taskId);
+      void view?.end();
+    }
   };
   let stopping = false;
   const loop = async () => {
