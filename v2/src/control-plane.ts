@@ -103,7 +103,7 @@ export class ControlPlane {
     catch (error) { this.db.close(); throw error; }
   }
 
-  private initializeSchema() {
+  private initializeSchema(): void {
     const version = (this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version;
     const hasTasks = Boolean(this.db.prepare("SELECT 1 AS found FROM sqlite_master WHERE type='table' AND name='tasks'").get());
     if (version > 4) throw Error('database schema is newer than this controller');
@@ -171,7 +171,13 @@ export class ControlPlane {
       if (violations.length) throw Error('database contains foreign-key violations');
       return;
     }
-    this.db.exec(`BEGIN IMMEDIATE;
+    this.db.exec('BEGIN IMMEDIATE;');
+    // Another process may have created the schema while this one waited for the lock.
+    if ((this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version !== 0) {
+      this.db.exec('ROLLBACK;');
+      return this.initializeSchema();
+    }
+    this.db.exec(`
       CREATE TABLE tasks (
         id TEXT PRIMARY KEY, stage TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued'
           CHECK(status IN ('queued','leased','done','failed','blocked','cancelled')),
@@ -197,6 +203,7 @@ export class ControlPlane {
     if (version===4) return;
     if (version!==3) throw Error('unsupported operation-ledger migration source');
     this.db.exec('BEGIN IMMEDIATE;');
+    if ((this.db.prepare('PRAGMA user_version').get() as {user_version:number}).user_version===4) { this.db.exec('ROLLBACK;'); return; }
     let transactionOpen=true;
     try {
       this.db.exec(`CREATE TABLE external_operations (

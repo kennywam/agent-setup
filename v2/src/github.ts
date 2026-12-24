@@ -77,6 +77,13 @@ export class GitHub {
     });
     return stdout.trim();
   }
+  /** Fetch the current base into the trusted repository and return its commit. */
+  async fetchBase(localRepository: string, repositoryId: string, branch: string): Promise<string> {
+    if (!/^[A-Za-z0-9_][A-Za-z0-9_./-]{0,200}$/.test(branch)) throw new Error('invalid base branch');
+    const ref = `refs/hc-base/${branch}`;
+    await this.git(repositoryId, url => ['-C', localRepository, 'fetch', '--quiet', '--no-tags', '--no-write-fetch-head', '--', url, `+refs/heads/${branch}:${ref}`]);
+    return this.git(repositoryId, () => ['-C', localRepository, 'rev-parse', '--verify', `${ref}^{commit}`]);
+  }
   private async remoteHead(repositoryId: string, ref: string): Promise<string | null> {
     const line = await this.git(repositoryId, url => ['ls-remote', '--refs', '--', url, ref]);
     return line ? line.split(/\s/)[0]! : null;

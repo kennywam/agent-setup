@@ -5,7 +5,7 @@ import type { EvidenceStore, VerifierCredential } from './evidence-store.ts';
 import { ExternalOperationRunner, type RemoteOperationAdapter } from './external-operation-runner.ts';
 import { publishBranch, type GitHub } from './github.ts';
 import { checkoutPath } from './pi-worker.ts';
-import { runChecks, type CheckOptions } from './verify.ts';
+import { runChecks, type Check, type CheckOptions, type CheckResult } from './verify.ts';
 import type { WorkerVerifier } from './worker-broker.ts';
 import { changedPaths, collectCandidate } from './workspace.ts';
 
@@ -59,7 +59,11 @@ export async function publishCandidate(options: DeliveryOptions, lease: Lease, t
   return { pullRequest: Number(reference.replace('pulls/', '')) };
 }
 
-export type PublishingVerifierOptions = DeliveryOptions & Omit<CheckOptions, 'repository' | 'revision'> & {
+export type PublishingVerifierOptions = Omit<DeliveryOptions, 'github'> & Omit<CheckOptions, 'repository' | 'revision' | 'checks'> & {
+  checks(lease: Lease): Check[];
+  /** Null keeps verified candidates in the trusted repository only. */
+  github(lease: Lease): GitHub | null;
+  onVerified?(lease: Lease, result: { candidate: string; checks: CheckResult[]; pullRequest: number | null }): void;
   evidence: EvidenceStore;
   controller: VerifierCredential;
   tester: VerifierCredential;
@@ -71,13 +75,18 @@ export function createPublishingVerifier(options: PublishingVerifierOptions): Wo
   return async (lease, attemptPath) => {
     const target = options.target(lease), { evidence } = options;
     const candidate = await collectCandidate(checkoutPath(attemptPath), target.repository, target.revision, `refs/hc-attempts/${lease.taskId.replace(/[^A-Za-z0-9_-]/g, '_')}-${lease.fence}`);
-    const { passed } = await runChecks({ ...options, repository: target.repository, revision: candidate });
+    const { passed, results } = await runChecks({ ...options, checks: options.checks(lease), repository: target.repository, revision: candidate });
     const attempt = options.control.list().find(task => task.id === lease.taskId)!.attempts;
     evidence.setTaskRevision(lease.taskId, target.repositoryId, candidate, options.controller);
     const record = evidence.record({ taskId: lease.taskId, repositoryId: target.repositoryId, revision: candidate, attempt, leaseFence: lease.fence,
       evidenceType: 'test', outcome: passed ? 'passed' : 'failed', credential: options.tester });
+    options.onVerified?.(lease, { candidate, checks: results, pullRequest: null });
     if (!passed) return { trusted: true, outcome: { kind: 'failure', retryable: true } };
-    await publishCandidate(options, lease, target, candidate);
+    const github = options.github(lease);
+    if (github) {
+      const { pullRequest } = await publishCandidate({ ...options, github }, lease, target, candidate);
+      options.onVerified?.(lease, { candidate, checks: results, pullRequest });
+    }
     return { trusted: true, outcome: { kind: 'success', evidenceRef: record.evidenceId } };
   };
 }

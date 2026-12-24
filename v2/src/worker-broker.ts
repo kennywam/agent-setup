@@ -171,6 +171,8 @@ export class PiWorkerBroker {
     const confirmed=await this.abortAndStop(active);
     return {controllerCancelled:true,processTerminated:confirmed,externalOperationsCancelled:false};
   }
+  /** Stop every worker without cancelling its task: the lease expires and the task can be retried. */
+  async shutdown() { await Promise.all([...this.active.values()].map(active=>this.abortAndStop(active))); }
   recoverOrphans(confirm: (session:SessionRecord)=>Promise<TerminationEvidence|null>) {
     return Promise.all(this.journal.list().filter(x=>x.state==='termination_unconfirmed').map(async session=>{
       const evidence=await confirm(session);
