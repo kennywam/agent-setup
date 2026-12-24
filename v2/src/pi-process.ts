@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
 import { PiRpcClient } from "./pi-rpc.ts";
+import type { ConfinedCommand } from "./sandbox.ts";
 import type { ProcessLauncher } from "./worker-broker.ts";
 
 export type PiProcessLaunchConfig = {
@@ -9,7 +10,7 @@ export type PiProcessLaunchConfig = {
   /** Exact child environment. Ambient variables are never inherited implicitly. */
   env: NodeJS.ProcessEnv;
   /** Confines the command. Without it the child runs with the broker's own OS access. */
-  sandbox?: (command: SandboxedCommand) => Promise<SandboxedCommand & { dispose(): Promise<void> }>;
+  sandbox?: (command: SandboxedCommand) => Promise<ConfinedCommand>;
 };
 export type SandboxedCommand = { executable: string; args: string[]; cwd: string; writable: string[] };
 
@@ -40,15 +41,15 @@ export function createPiProcessLauncher(
       cwd,
       writable: [cwd, sessionDir],
     };
-    const confined = config.sandbox
+    const confined: SandboxedCommand & Partial<ConfinedCommand> = config.sandbox
       ? await config.sandbox(command)
-      : { ...command, dispose: async () => {} };
+      : command;
     const child = spawn(
       confined.executable,
       confined.args,
       {
         cwd,
-        env,
+        env: { ...env, ...confined.env },
         stdio: ["pipe", "pipe", "pipe"],
         shell: false,
         windowsHide: true,
@@ -58,11 +59,12 @@ export function createPiProcessLauncher(
     try {
       await once(child, "spawn");
     } catch (error) {
-      await confined.dispose();
+      await confined.dispose?.();
       throw error;
     }
     if (!child.pid)
       throw new Error("Pi process did not expose a process identity");
+    const supervision = confined.supervise?.(child.pid);
     const leaderExit = new Promise<{
       code: number | null;
       signal: NodeJS.Signals | null;
@@ -72,14 +74,16 @@ export function createPiProcessLauncher(
       ),
     );
     const exitPromise = leaderExit.then(async (result) => {
+      await supervision?.stop();
       await waitForProcessGroupExit(child.pid!);
-      await confined.dispose();
+      await confined.dispose?.();
       return result;
     });
     return {
       client: new PiRpcClient(child),
       pid: child.pid,
       waitForExit: () => exitPromise,
+      stopReason: () => supervision?.reason() ?? null,
       terminate: (signal) => {
         try {
           process.kill(-child.pid!, signal);

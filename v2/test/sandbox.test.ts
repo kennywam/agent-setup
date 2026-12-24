@@ -38,7 +38,7 @@ test('a confined worker reaches only its workspace and the lease proxy', { skip:
   const confined = await confine({ executable: process.execPath, args: [script, secret, outside, inside, String(ports[0]), String(ports[1])], cwd: inside, writable: [inside] },
     { proxyBaseUrl: `http://127.0.0.1:${ports[0]}`, readOnly: [nodePrefix], writable: [] });
   try {
-    const child = spawn(confined.executable, confined.args, { cwd: inside, env: { PATH: '/usr/bin:/bin' } });
+    const child = spawn(confined.executable, confined.args, { cwd: inside, env: { PATH: '/usr/bin:/bin', ...confined.env } });
     let output = '', errors = ''; child.stdout.on('data', d => output += d); child.stderr.on('data', d => errors += d);
     await once(child, 'close');
     assert.ok(output, `sandboxed probe produced no output: ${errors}`);

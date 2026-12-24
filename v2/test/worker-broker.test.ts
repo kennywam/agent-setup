@@ -102,6 +102,14 @@ test('a failed prompt keeps blocking successors until the process has really exi
   await failed; assert.deepEqual(signals,['SIGTERM','SIGKILL']); assert.equal(f.journal.list()[0]?.state,'terminated');
 });
 
+test('a resource-limit stop is reported as the reason and never finishes the task',async t=>{
+  const f=fixture(t); const process=new FakeProcess();
+  const broker=new PiWorkerBroker(f.control,f.journal,join(f.dir,'workspaces'),async()=>({...process.managed(),stopReason:()=>'worker stopped: more than 40 processes'}),async()=>({outcome:success,trusted:true}),5000,1000);
+  const running=broker.run(lease,1,'synthetic task'); await new Promise(resolve=>setImmediate(resolve));
+  process.prompt.reject(new Error('process closed')); process.exit();
+  await assert.rejects(running,/more than 40 processes/); assert.equal(f.calls.finished,0);
+});
+
 test('a worker that never settles is stopped at its runtime limit',async t=>{
   const f=fixture(t); const process=new FakeProcess(); process.client.close=async()=>{process.exit();return {exited:true,signal:null};};
   const broker=new PiWorkerBroker(f.control,f.journal,join(f.dir,'workspaces'),async()=>process.managed(),async()=>({outcome:success,trusted:true}),5000,1000,200);

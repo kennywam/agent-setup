@@ -33,6 +33,8 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y bubblewrap
       # Ubuntu blocks the unprivileged user namespaces that the worker sandbox needs.
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # Worker resource limits need a systemd user session.
+      - run: sudo loginctl enable-linger "$USER"
       - run: npm run check
         working-directory: v2
         env:
