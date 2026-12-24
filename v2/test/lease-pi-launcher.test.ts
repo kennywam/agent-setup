@@ -40,7 +40,7 @@ test('launches with only an ephemeral Pi agent dir and closes proxy/config after
   let active = true;
   const launch = createLeasePiProcessLauncher({
     privateStateDirectory: () => state,
-    gatewayPolicy: () => ({ approvedGatewayUrl: gateway.baseUrl, models: [model.id], maxRequests: 3,
+    gatewayPolicy: () => ({ approvedGatewayUrl: `${gateway.baseUrl}/v1`, models: [model.id], maxRequests: 3,
       maxOutputTokens: 200, maxOutputTokensPerRequest: 100,
       isLeaseActive: () => active, upstreamKey: () => 'upstream-mock-secret-only' }),
     modelMetadata: [model], workerEnv: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8' },
@@ -80,11 +80,11 @@ test('does not launch with credential-like ambient variables or mismatched model
   const state = await mkdtemp(join(tmpdir(), 'hc-lease-pi-test-'));
   try {
     assert.throws(() => createLeasePiProcessLauncher({ privateStateDirectory: () => state,
-      gatewayPolicy: () => ({ approvedGatewayUrl: 'http://127.0.0.1:8000', models: [model.id], maxRequests: 1,
+      gatewayPolicy: () => ({ approvedGatewayUrl: 'http://127.0.0.1:8000/v1', models: [model.id], maxRequests: 1,
         maxOutputTokens: 10, maxOutputTokensPerRequest: 10, isLeaseActive: () => true, upstreamKey: () => 'secret' }),
       modelMetadata: [model], workerEnv: { PATH: '/bin', OPENAI_API_KEY: 'unexpected' }, createProcessLauncher: () => async () => fakeProcess().process }), /not allowed/);
     const launch = createLeasePiProcessLauncher({ privateStateDirectory: () => state,
-      gatewayPolicy: () => ({ approvedGatewayUrl: 'http://127.0.0.1:8000', models: ['unmatched'], maxRequests: 1,
+      gatewayPolicy: () => ({ approvedGatewayUrl: 'http://127.0.0.1:8000/v1', models: ['unmatched'], maxRequests: 1,
         maxOutputTokens: 10, maxOutputTokensPerRequest: 10, isLeaseActive: () => true, upstreamKey: () => 'secret' }),
       modelMetadata: [model], workerEnv: { PATH: '/bin' }, createProcessLauncher: () => async () => fakeProcess().process });
     await assert.rejects(() => launch({ cwd: state, sessionDir: state, lease }), /exactly match/);
@@ -95,7 +95,7 @@ test('cleans ephemeral resources when Pi process launch fails', async () => {
   const state = await mkdtemp(join(tmpdir(), 'hc-lease-pi-test-'));
   const gateway = await mockGateway();
   const launch = createLeasePiProcessLauncher({ privateStateDirectory: () => state,
-    gatewayPolicy: () => ({ approvedGatewayUrl: gateway.baseUrl, models: [model.id], maxRequests: 1,
+    gatewayPolicy: () => ({ approvedGatewayUrl: `${gateway.baseUrl}/v1`, models: [model.id], maxRequests: 1,
       maxOutputTokens: 10, maxOutputTokensPerRequest: 10, isLeaseActive: () => true, upstreamKey: () => 'secret' }),
     modelMetadata: [model], workerEnv: { PATH: '/bin' }, createProcessLauncher: () => async () => { throw new Error('mock spawn failed'); } });
   try {

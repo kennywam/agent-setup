@@ -123,3 +123,42 @@ test('marks disconnected upstream work uncertain and keeps its reservation', asy
     assert.equal(proxy.usage().uncertainUpstreamOperations, 1);
   } finally { await proxy.close(); await upstream.close(); }
 });
+
+test('rejects gateway routing and billable server-tool fields that could escape the model allowlist', async () => {
+  let forwarded = 0;
+  const upstream = await mockGateway((_request, response) => { forwarded += 1; response.end('{}'); });
+  const proxy = await proxyOptions(upstream.url);
+  try {
+    for (const extra of [{ models: ['premium/model'] }, { route: 'fallback' }, { provider: { order: ['x'] } }, { plugins: [{ id: 'web' }] },
+      { tools: [{ type: 'openrouter:web_search' }] }])
+      assert.equal((await post(proxy, { ...validBody, ...extra })).status, 400, JSON.stringify(extra));
+    assert.equal(forwarded, 0); assert.equal(proxy.usage().reservedRequests, 0);
+    assert.equal((await post(proxy, { ...validBody, store: false, stream_options: { include_usage: true }, tools: [{ type: 'function', function: { name: 'bash' } }] })).status, 200);
+  } finally { await proxy.close(); await upstream.close(); }
+});
+
+test('delivers compressed gateway responses intact and calls the documented v1 path', async () => {
+  const { gzipSync } = await import('node:zlib'); let path = '';
+  const text = JSON.stringify({ id: 'mock', choices: [], filler: 'x'.repeat(5000) }); const body = gzipSync(text);
+  const upstream = await mockGateway((request, response) => { path = String(request.url);
+    response.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip', 'content-length': String(body.length) }); response.end(body); });
+  const proxy = await proxyOptions(upstream.url);
+  try { assert.equal(await (await post(proxy, validBody)).text(), text); assert.equal(path, '/v1/chat/completions'); }
+  finally { await proxy.close(); await upstream.close(); }
+  await assert.rejects(() => proxyOptions('https://gateway.example/'), /v1/);
+});
+
+test('a malformed target or failing lease authority returns an error without crashing the broker', async () => {
+  const { request } = await import('node:http');
+  const upstream = await mockGateway((_request, response) => response.end('{}'));
+  let broken = false;
+  const proxy = await proxyOptions(upstream.url, { isLeaseActive: () => { if (broken) throw new Error('database is locked'); return true; } });
+  const crashes: unknown[] = []; const record = (error: unknown) => { crashes.push(error); };
+  process.on('unhandledRejection', record);
+  const raw = (path: string) => new Promise<number | string>(resolve => {
+    const call = request(`${proxy.baseUrl}`, { path, headers: auth(proxy.localToken), timeout: 500 }, response => { response.resume(); resolve(response.statusCode!); });
+    call.on('timeout', () => { call.destroy(); resolve('timeout'); }); call.on('error', () => resolve('error')); call.end(); });
+  try {
+    assert.equal(await raw('//'), 400); broken = true; assert.equal(await raw('/v1/models'), 503); assert.deepEqual(crashes, []);
+  } finally { process.off('unhandledRejection', record); await proxy.close(); await upstream.close(); }
+});

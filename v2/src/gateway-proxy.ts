@@ -27,6 +27,11 @@ export type GatewayProxyHandle = {
   usage(): { reservedRequests: number; reservedOutputTokens: number; uncertainUpstreamOperations: number };
 };
 
+/** Everything Pi's openai-completions client sends. Gateway routing fields (models, route, provider, plugins) stay out:
+ * they can select a model or billable service outside the allowlist. */
+const FORWARDED_FIELDS = new Set(['model', 'messages', 'stream', 'stream_options', 'store', 'max_tokens', 'max_completion_tokens', 'n',
+  'temperature', 'top_p', 'stop', 'seed', 'response_format', 'tools', 'tool_choice', 'parallel_tool_calls', 'tool_stream',
+  'reasoning', 'reasoning_effort', 'thinking', 'enable_thinking', 'chat_template_kwargs', 'prompt_cache_key', 'prompt_cache_retention']);
 const MAX_BODY_DEFAULT = 1_048_576;
 const MAX_POLICY_REQUESTS = 100;
 const MAX_POLICY_TOKENS = 1_000_000;
@@ -38,6 +43,7 @@ function validPolicy(policy: GatewayProxyPolicy) {
   if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', '::1', 'localhost'].includes(url.hostname)))
     throw Error('gateway must use HTTPS except for loopback test gateways');
   if (!url.pathname.endsWith('/')) url.pathname += '/';
+  if (!url.pathname.endsWith('/v1/')) throw Error('gateway URL must be the /v1 API root');
   if (url.username || url.password || url.search || url.hash) throw Error('gateway URL cannot contain credentials, query or fragment');
   if (!Array.isArray(policy.models) || policy.models.length < 1 || policy.models.length > 100 || new Set(policy.models).size !== policy.models.length || policy.models.some(m => !/^[A-Za-z0-9_.:/-]{1,160}$/.test(m)))
     throw Error('invalid approved model allowlist');
@@ -86,7 +92,7 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
   const active = new Set<AbortController>();
   let closing = false;
 
-  const server: Server = createServer(async (request, response) => {
+  const handle = async (request: IncomingMessage, response: ServerResponse) => {
     if (closing) return sendJson(response, 503, { error: { type: 'proxy_closed' } });
     const remote = request.socket.remoteAddress;
     if (remote !== '127.0.0.1' && remote !== '::1' && remote !== '::ffff:127.0.0.1')
@@ -94,6 +100,7 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
     if (!bearerMatches(request, localTokenBytes)) return sendJson(response, 401, { error: { type: 'unauthorized' } });
     if (!policy.isLeaseActive(policy.taskId, policy.leaseFence)) return sendJson(response, 403, { error: { type: 'lease_revoked' } });
 
+    if (!URL.canParse(request.url ?? '/', 'http://127.0.0.1')) return sendJson(response, 400, { error: { type: 'invalid_target' } });
     const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
     if (request.method === 'GET' && pathname === '/v1/models') {
       return sendJson(response, 200, { object: 'list', data: policy.models.map(id => ({ id, object: 'model', owned_by: 'llmtrack' })) });
@@ -115,6 +122,10 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
       return sendJson(response, 403, { error: { type: 'lease_revoked' } });
     if (typeof payload.model !== 'string' || !policy.models.includes(payload.model))
       return sendJson(response, 403, { error: { type: 'model_not_allowed' } });
+    const unsupported = Object.keys(payload).find(field => !FORWARDED_FIELDS.has(field));
+    if (unsupported) return sendJson(response, 400, { error: { type: 'unsupported_field', field: unsupported.slice(0, 64) } });
+    if (payload.tools !== undefined && (!Array.isArray(payload.tools) || payload.tools.some(tool => (tool as { type?: unknown } | null)?.type !== 'function')))
+      return sendJson(response, 400, { error: { type: 'unsupported_tool_type' } });
     const tokenLimits = [payload.max_tokens, payload.max_completion_tokens].filter(value => value !== undefined);
     if (tokenLimits.length === 0 || tokenLimits.some(value => !Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > policy.maxOutputTokensPerRequest))
       return sendJson(response, 400, { error: { type: 'output_limit_exceeded' } });
@@ -143,7 +154,7 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
       }
     });
     try {
-      const upstream = await fetchImpl(new URL('v1/chat/completions', gateway), {
+      const upstream = await fetchImpl(new URL('chat/completions', gateway), {
         method: 'POST',
         redirect: 'error',
         headers: { 'authorization': `Bearer ${upstreamKey}`, 'content-type': 'application/json', 'accept': request.headers.accept ?? 'application/json' },
@@ -153,8 +164,8 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
       if (downstreamGone) return;
       response.writeHead(upstream.status, {
         'content-type': upstream.headers.get('content-type') ?? 'application/json',
+        // No content-length: fetch has already decompressed the body.
         'cache-control': 'no-store',
-        ...(upstream.headers.get('content-length') ? { 'content-length': upstream.headers.get('content-length')! } : {}),
       });
       if (upstream.body) await pipeline(Readable.fromWeb(upstream.body as import('node:stream/web').ReadableStream), response);
       else response.end();
@@ -165,6 +176,12 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
     } finally {
       active.delete(controller);
     }
+  };
+  const server: Server = createServer((request, response) => {
+    handle(request, response).catch(() => {
+      if (response.headersSent) response.destroy();
+      else sendJson(response, 503, { error: { type: 'proxy_unavailable' } });
+    });
   });
   server.on('clientError', (_error, socket) => socket.destroy());
   await new Promise<void>((resolve, reject) => {
