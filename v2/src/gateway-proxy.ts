@@ -11,6 +11,8 @@ export type GatewayProxyPolicy = {
   maxRequests: number;
   maxOutputTokens: number;
   maxOutputTokensPerRequest: number;
+  /** Optional atomic durable reservation supplied by the controller-owned budget ledger. */
+  reserveOutput?(taskId: string, fence: number, requestedTokens: number): { reservedRequests: number; reservedOutputTokens: number } | null;
   maxRequestBytes?: number;
   /** Must verify the exact task, fence and live lease against durable controller state. */
   isLeaseActive(taskId: string, fence: number): boolean;
@@ -132,12 +134,21 @@ export async function startLeaseScopedGatewayProxy(policy: GatewayProxyPolicy): 
     if (payload.n !== undefined && payload.n !== 1)
       return sendJson(response, 400, { error: { type: 'multiple_choices_not_allowed' } });
     const requestedTokens = Math.max(...tokenLimits as number[]);
-    if (reservedRequests >= policy.maxRequests || reservedOutputTokens + requestedTokens > policy.maxOutputTokens)
+    if (!policy.reserveOutput && (reservedRequests >= policy.maxRequests || reservedOutputTokens + requestedTokens > policy.maxOutputTokens))
       return sendJson(response, 429, { error: { type: 'lease_budget_exhausted' } });
 
     // Reserve before any asynchronous work. Ambiguous/failed upstream calls consume their reservation.
-    reservedRequests += 1;
-    reservedOutputTokens += requestedTokens;
+    if (policy.reserveOutput) {
+      let durableReservation: { reservedRequests: number; reservedOutputTokens: number } | null;
+      try { durableReservation = policy.reserveOutput(policy.taskId, policy.leaseFence, requestedTokens); }
+      catch { return sendJson(response, 503, { error: { type: 'budget_reservation_unavailable' } }); }
+      if (!durableReservation) return sendJson(response, 429, { error: { type: 'lease_budget_exhausted_or_revoked' } });
+      reservedRequests = durableReservation.reservedRequests;
+      reservedOutputTokens = durableReservation.reservedOutputTokens;
+    } else {
+      reservedRequests += 1;
+      reservedOutputTokens += requestedTokens;
+    }
     let upstreamKey: string;
     try { upstreamKey = policy.upstreamKey(); }
     catch { return sendJson(response, 503, { error: { type: 'gateway_credential_unavailable' } }); }
