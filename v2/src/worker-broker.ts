@@ -71,9 +71,16 @@ export class BrokerJournal {
   }
 }
 
+type ActiveWorker = {lease:Lease;process:ManagedPiProcess;workspace:string;timer:NodeJS.Timeout;stopping?:Promise<boolean>};
+
+function within<T>(work: Promise<T>, ms: number, fallback: T): Promise<T> {
+  let timer!: NodeJS.Timeout;
+  return Promise.race([work,new Promise<T>(resolve=>{timer=setTimeout(()=>resolve(fallback),ms);})]).finally(()=>clearTimeout(timer));
+}
+
 /** Broker process lifecycle. Workspace separation is defense-in-depth and is not an OS sandbox. */
 export class PiWorkerBroker {
-  private readonly active = new Map<string,{lease:Lease;process:ManagedPiProcess;workspace:string;timer:NodeJS.Timeout;settled:boolean}>();
+  private readonly active = new Map<string,ActiveWorker>();
   private readonly root: string;
   private readonly control: BrokerControl;
   private readonly journal: BrokerJournal;
@@ -81,9 +88,12 @@ export class PiWorkerBroker {
   private readonly verify: WorkerVerifier;
   private readonly leaseTtlMs: number;
   private readonly heartbeatEveryMs: number;
+  private readonly maxRuntimeMs: number;
   constructor(control: BrokerControl, journal: BrokerJournal, workspaceRoot: string,
-    launch: ProcessLauncher, verify: WorkerVerifier, leaseTtlMs = 30_000, heartbeatEveryMs = 10_000) {
+    launch: ProcessLauncher, verify: WorkerVerifier, leaseTtlMs = 30_000, heartbeatEveryMs = 10_000, maxRuntimeMs = 3_600_000) {
     if (leaseTtlMs < 1000 || heartbeatEveryMs < 100 || heartbeatEveryMs >= leaseTtlMs) throw new Error('invalid broker heartbeat bounds');
+    if (!Number.isSafeInteger(maxRuntimeMs) || maxRuntimeMs < 1 || maxRuntimeMs > 86_400_000) throw new Error('invalid worker runtime limit');
+    this.maxRuntimeMs=maxRuntimeMs;
     this.control=control; this.journal=journal; this.launch=launch; this.verify=verify;
     this.leaseTtlMs=leaseTtlMs; this.heartbeatEveryMs=heartbeatEveryMs;
     this.root=resolve(workspaceRoot);
@@ -103,45 +113,57 @@ export class PiWorkerBroker {
     try { process=await this.launch({cwd:attemptPath,sessionDir,lease}); }
     catch(error) { this.journal.update(lease,'failed'); throw error; }
     this.journal.update(lease,'running',process.pid);
-    const active={lease,process,workspace:attemptPath,settled:false,timer:setInterval(()=>{
+    const active:ActiveWorker={lease,process,workspace:attemptPath,timer:setInterval(()=>{
       try { active.lease=this.control.heartbeat(active.lease,this.leaseTtlMs); }
-      catch { void this.cancelLease(lease,'lease_revoked'); }
+      // Stop only this process: the task may already belong to a successor attempt.
+      catch { clearInterval(active.timer); this.abortAndStop(active).catch(()=>{}); }
     },this.heartbeatEveryMs)};
     this.active.set(id,active);
-    let stopped=false;
+    let deadline!:NodeJS.Timeout;
     try {
-      const response=await process.client.promptAndWait(prompt);
+      const response=await Promise.race([process.client.promptAndWait(prompt),new Promise<never>((_,reject)=>{
+        deadline=setTimeout(()=>reject(new Error('worker exceeded its runtime limit')),this.maxRuntimeMs);
+      })]);
       if (response.command!=='prompt') throw new Error('Pi did not acknowledge prompt command');
-      active.settled=true; this.journal.update(lease,'settled');
-      const terminated=await this.stopProcess(active); stopped=true;
+      this.journal.update(lease,'settled');
+      const terminated=await this.stopProcess(active);
       if (!terminated) throw new Error('Pi process termination is unconfirmed');
       const verified=await this.verify(active.lease,attemptPath);
       if (!verified.trusted) throw new Error('worker result lacks trusted verification');
       this.control.finish(active.lease,verified.outcome);
       return verified;
-    } catch(error) {
-      if (!active.settled) this.journal.update(lease,'failed');
-      throw error;
     } finally {
-      clearInterval(active.timer); this.active.delete(id);
-      if (!stopped) await this.stopProcess(active);
+      clearTimeout(deadline); clearInterval(active.timer);
+      // The journal keeps blocking successors until this confirms that the process is gone.
+      try { await this.stopProcess(active); } finally { this.active.delete(id); }
     }
   }
-  private async stopProcess(active:{lease:Lease;process:ManagedPiProcess;workspace:string;timer:NodeJS.Timeout;settled:boolean}) {
+  private stopProcess(active:ActiveWorker) { return active.stopping??=this.stopOnce(active); }
+  private async stopOnce(active:ActiveWorker) {
     void active.process.client.close(1000).catch(() => {});
-    let exited=await Promise.race([active.process.waitForExit().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),1200))]);
-    if (!exited) active.process.terminate('SIGTERM');
-    exited=await Promise.race([active.process.waitForExit().then(()=>true),new Promise<boolean>(resolve=>setTimeout(()=>resolve(false),3000))]);
+    const exit=active.process.waitForExit().then(()=>true);
+    let exited=await within(exit,1200,false);
+    for (const signal of ['SIGTERM','SIGKILL'] as const) {
+      if (exited) break;
+      active.process.terminate(signal);
+      exited=await within(exit,3000,false);
+    }
     this.journal.update(active.lease,exited?'terminated':'termination_unconfirmed',active.process.pid);
     return exited;
   }
-  async cancelLease(lease: Lease, reason = 'controller_cancelled'): Promise<{controllerCancelled:boolean;processTerminated:boolean;externalOperationsCancelled:false}> {
+  private async abortAndStop(active:ActiveWorker) {
+    if (!active.stopping) {
+      this.journal.update(active.lease,'cancel_requested',active.process.pid);
+      // Pi may be hung, so its answer is optional.
+      await within(active.process.client.command('abort').then(()=>{},()=>{}),1000,undefined);
+    }
+    return this.stopProcess(active);
+  }
+  async cancelLease(lease: Lease): Promise<{controllerCancelled:boolean;processTerminated:boolean;externalOperationsCancelled:false}> {
     this.control.cancel(lease.taskId);
     const active=this.active.get(this.id(lease));
     if (!active) return {controllerCancelled:true,processTerminated:false,externalOperationsCancelled:false};
-    this.journal.update(lease,'cancel_requested',active.process.pid);
-    try { await active.process.client.command('abort'); } catch { /* process exit may race with abort */ }
-    const confirmed=await this.stopProcess(active);
+    const confirmed=await this.abortAndStop(active);
     return {controllerCancelled:true,processTerminated:confirmed,externalOperationsCancelled:false};
   }
   recoverOrphans(confirm: (session:SessionRecord)=>Promise<TerminationEvidence|null>) {
