@@ -572,6 +572,13 @@ export class ControlPlane {
     return row;
   }
 
+  /** Read-only authority check for the proxy, budget ledger and evidence store. */
+  isLeaseCurrent(taskId: string, fence: number, attempt?: number): boolean {
+    const row = this.db.prepare("SELECT attempts FROM tasks WHERE id=? AND fence=? AND status='leased' AND lease_until>?")
+      .get(taskId,fence,this.clock()) as {attempts:number} | undefined;
+    return row !== undefined && (attempt === undefined || row.attempts === attempt);
+  }
+
   heartbeat(lease: Lease, ttlMs: number): Lease {
     duration(ttlMs);
     return this.tx(() => {

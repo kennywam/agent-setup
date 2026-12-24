@@ -29,7 +29,7 @@ class MockPi extends EventEmitter {
 }
 
 test('pins the documented RPC version and correlates out-of-order responses', async () => {
-  assert.equal(SUPPORTED_PI_RPC_VERSION, '1.11.0');
+  assert.equal(SUPPORTED_PI_RPC_VERSION, '1.10.0');
   const child = new MockPi(); const client = new PiRpcClient(child as never);
   const first = client.command('get_state'); const second = client.command('get_messages');
   await new Promise(resolve => setImmediate(resolve));

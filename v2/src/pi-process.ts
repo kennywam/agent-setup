@@ -8,7 +8,10 @@ export type PiProcessLaunchConfig = {
   executableArgs?: string[];
   /** Exact child environment. Ambient variables are never inherited implicitly. */
   env: NodeJS.ProcessEnv;
+  /** Confines the command. Without it the child runs with the broker's own OS access. */
+  sandbox?: (command: SandboxedCommand) => Promise<SandboxedCommand & { dispose(): Promise<void> }>;
 };
+export type SandboxedCommand = { executable: string; args: string[]; cwd: string; writable: string[] };
 
 /** Starts Pi in RPC mode without a shell, in the broker-assigned attempt workspace. */
 export function createPiProcessLauncher(
@@ -31,9 +34,18 @@ export function createPiProcessLauncher(
   return async ({ cwd, sessionDir }) => {
     if (process.platform === "win32")
       throw new Error("Windows process-tree supervision is not implemented");
+    const command = {
+      executable: config.executable,
+      args: [...args, "--mode", "rpc", "--session-dir", sessionDir],
+      cwd,
+      writable: [cwd, sessionDir],
+    };
+    const confined = config.sandbox
+      ? await config.sandbox(command)
+      : { ...command, dispose: async () => {} };
     const child = spawn(
-      config.executable,
-      [...args, "--mode", "rpc", "--session-dir", sessionDir],
+      confined.executable,
+      confined.args,
       {
         cwd,
         env,
@@ -43,7 +55,12 @@ export function createPiProcessLauncher(
         detached: true,
       },
     ) as ChildProcessWithoutNullStreams;
-    await once(child, "spawn");
+    try {
+      await once(child, "spawn");
+    } catch (error) {
+      await confined.dispose();
+      throw error;
+    }
     if (!child.pid)
       throw new Error("Pi process did not expose a process identity");
     const leaderExit = new Promise<{
@@ -56,6 +73,7 @@ export function createPiProcessLauncher(
     );
     const exitPromise = leaderExit.then(async (result) => {
       await waitForProcessGroupExit(child.pid!);
+      await confined.dispose();
       return result;
     });
     return {

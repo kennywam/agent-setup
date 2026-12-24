@@ -3,8 +3,8 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { once } from 'node:events';
 import { TextDecoder } from 'node:util';
 
-/** RPC contract verified against Pi coding-agent v1.11.0. */
-export const SUPPORTED_PI_RPC_VERSION = '1.11.0';
+/** RPC contract exercised end to end against this Pi coding-agent release (test/pi-worker.test.ts). */
+export const SUPPORTED_PI_RPC_VERSION = '1.10.0';
 const MAX_RECORD_CHARS = 16 * 1024 * 1024;
 export type PiRpcRecord = Record<string, unknown> & { type?: string; id?: string };
 export type PiRpcResponse = PiRpcRecord & { type: 'response'; success: boolean; command: string };

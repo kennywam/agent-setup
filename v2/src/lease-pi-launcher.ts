@@ -1,12 +1,14 @@
+import type { Lease } from './control-plane.ts';
+import type { ProcessExit } from './worker-broker.ts';
 import { startLeaseScopedGatewayProxy, type GatewayProxyPolicy } from './gateway-proxy.ts';
 import { createPiProxyAgentDirectory, type PiProxyModel } from './pi-proxy-config.ts';
 
-export type PiLeaseIdentity = { taskId: string; workerId: string; stage: string; fence: number; token: string; until: number };
+export type PiLeaseIdentity = Lease;
 export type PiProcessInput = { cwd: string; sessionDir: string; lease: PiLeaseIdentity };
 export type ManagedPiProcessLike<TClient = unknown> = {
   client: TClient;
   pid: number;
-  waitForExit(): Promise<unknown>;
+  waitForExit(): Promise<ProcessExit>;
   terminate(signal: NodeJS.Signals): void;
 };
 export type PiProcessLauncher<TClient = unknown> = (input: PiProcessInput) => Promise<ManagedPiProcessLike<TClient>>;
@@ -22,7 +24,7 @@ export type LeasePiLauncherOptions<TClient = unknown> = {
   /** Explicit, allowlisted environment values. Never derived from process.env implicitly. */
   workerEnv: NodeJS.ProcessEnv;
   /** Factory creates the existing pinned Pi RPC process launcher with this exact env. */
-  createProcessLauncher(env: NodeJS.ProcessEnv): PiProcessLauncher<TClient>;
+  createProcessLauncher(env: NodeJS.ProcessEnv, access: { proxyBaseUrl: string; agentDirectory: string }): PiProcessLauncher<TClient>;
 };
 
 const safeEnvironmentNames = new Set(['PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'TERM', 'CI']);
@@ -63,7 +65,7 @@ export function createLeasePiProcessLauncher<TClient>(options: LeasePiLauncherOp
         })),
       });
       const env = { ...safeWorkerEnv, ...config.env };
-      const process = await options.createProcessLauncher(env)(input);
+      const process = await options.createProcessLauncher(env, { proxyBaseUrl: proxy.baseUrl, agentDirectory: config.agentDirectory })(input);
       let proxyClosePromise: Promise<void> | undefined;
       const stopProxy = () => proxyClosePromise ??= proxy.close().catch(() => {});
       const leaseMonitor = setInterval(() => {

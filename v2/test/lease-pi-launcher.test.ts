@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { createLeasePiProcessLauncher, type ManagedPiProcessLike, type PiLeaseIdentity } from '../src/lease-pi-launcher.ts';
+import type { ProcessExit } from '../src/worker-broker.ts';
 import type { PiProxyModel } from '../src/pi-proxy-config.ts';
 
 const lease: PiLeaseIdentity = { taskId: 'task-1', workerId: 'worker-1', stage: 'implement', fence: 4, token: 'controller-lease-token', until: Date.now() + 10_000 };
@@ -26,10 +27,10 @@ async function mockGateway() {
     close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())) };
 }
 function fakeProcess() {
-  let finish!: (value: string) => void;
-  const exit = new Promise<string>(resolve => { finish = resolve; });
-  const process: ManagedPiProcessLike = { client: {}, pid: 42, waitForExit: () => exit, terminate: () => finish('terminated') };
-  return { process, finish: () => finish('exited') };
+  let finish!: (value: ProcessExit) => void;
+  const exit = new Promise<ProcessExit>(resolve => { finish = resolve; });
+  const process: ManagedPiProcessLike = { client: {}, pid: 42, waitForExit: () => exit, terminate: () => finish({ code: null, signal: 'SIGTERM' }) };
+  return { process, finish: () => finish({ code: 0, signal: null }) };
 }
 
 test('launches with only an ephemeral Pi agent dir and closes proxy/config after confirmed process exit', async () => {

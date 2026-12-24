@@ -134,3 +134,13 @@ The lease ceiling here is measured in requested output tokens and request count 
 ### Durable inference reservations
 
 `src/inference-budget.ts` provides a separate local SQLite ledger for per-task/per-fence request and requested-output-token reservations. It is intended to be the proxy's `reserveOutput` callback. Provisioning is idempotent for identical route-policy values and rejects any change to a budget for the same lease fence. Reservations commit before the gateway request and are never refunded after failures or ambiguous outcomes. The ledger survives controller/proxy restarts and is local to the controller host. It still requires the caller to supply already approved limits and an authoritative lease-check callback. It does not infer or alter dollar budgets, prices, input/context limits, provider credits or rate limits. No inference is run by tests.
+
+### Composed Pi worker
+
+`src/pi-worker.ts` joins the pieces into one broker. For each lease it provisions the durable budget, clones the approved base commit into an attempt-only checkout, starts the lease proxy, and runs Pi inside an OS sandbox. `src/workspace.ts` then copies the worker's commit into the trusted repository as `refs/hc-attempts/*` without running hooks or commands from the worker's checkout.
+
+`src/sandbox.ts` uses `sandbox-exec` on macOS and Bubblewrap on Linux. The worker can write only to its checkout, session and lease directories, can read only system files and the listed runtime installs, and can connect only to its own lease proxy. A host without one of these tools is refused. The sandbox does not limit CPU, memory, disk or process count. It still needs an independent security review before real inference.
+
+Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
+
+`test/pi-worker.test.ts` runs a real Pi against a scripted local gateway, so it uses no inference. CI has no Pi install and skips it. Run it with `HC_TEST_PI_CLI=<pi>/dist/cli.js HC_TEST_PI_ROOT=<install root> npm test`.
