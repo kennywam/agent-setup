@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { once } from "node:events";
-import { PiRpcClient } from "./pi-rpc.ts";
+import { PiRpcClient, type PiRpcEvent } from "./pi-rpc.ts";
 import type { ConfinedCommand } from "./sandbox.ts";
 import type { ProcessLauncher } from "./worker-broker.ts";
 
@@ -11,6 +11,8 @@ export type PiProcessLaunchConfig = {
   env: NodeJS.ProcessEnv;
   /** Confines the command. Without it the child runs with the broker's own OS access. */
   sandbox?: (command: SandboxedCommand) => Promise<ConfinedCommand>;
+  /** Receives every record Pi emits. One-way: it cannot write to Pi, and its failures are ignored. */
+  onEvent?: PiRpcEvent;
 };
 export type SandboxedCommand = { executable: string; args: string[]; cwd: string; writable: string[] };
 
@@ -80,7 +82,7 @@ export function createPiProcessLauncher(
       return result;
     });
     return {
-      client: new PiRpcClient(child),
+      client: new PiRpcClient(child, config.onEvent),
       pid: child.pid,
       waitForExit: () => exitPromise,
       stopReason: () => supervision?.reason() ?? null,
