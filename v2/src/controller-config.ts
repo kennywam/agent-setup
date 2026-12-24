@@ -50,6 +50,7 @@ export function loadConfig(path: string): ControllerConfig {
   need(Number.isInteger(value.maxRuntimeMinutes) && value.maxRuntimeMinutes >= 1 && value.maxRuntimeMinutes <= 1440, 'maxRuntimeMinutes');
   need(value.leaseMs === undefined || (Number.isInteger(value.leaseMs) && value.leaseMs >= 1000 && value.leaseMs <= 600_000), 'leaseMs');
   need(value.viewCommand === undefined || (Array.isArray(value.viewCommand) && value.viewCommand.length > 0 && value.viewCommand.every(text)), 'viewCommand');
+  need(value.viewCommand === undefined || !/[\s'"\\$`;&|<>()*?!]/.test(path), 'viewCommand needs a config path without spaces, quotes or shell characters');
   for (const [name, project] of Object.entries(value.projects ?? {})) {
     need(NAME.test(name) && isAbsolute(project.repository ?? '') && text(project.baseBranch), `project ${name}`);
     need(Array.isArray(project.checks) && project.checks.length > 0 && project.checks.every(check => text(check.name) && Array.isArray(check.command) && check.command.length > 0 && check.command.every(text)), `project ${name} needs checks`);

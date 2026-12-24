@@ -36,7 +36,7 @@ async function main() {
   }
   if (command === 'view') {
     if (!id || !TASK_ID.test(id)) throw new Error('view needs a task ID');
-    if (!await followView(config.stateRoot, id, text => process.stdout.write(text))) throw new Error(`no view for ${id}`);
+    if (!await followView(config.stateRoot, id, text => process.stdout.write(text))) throw new Error(`no view for ${id}, or it stopped without finishing`);
     return;
   }
   const jobs = new JobStore(config.stateRoot);

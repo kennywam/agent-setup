@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, utimesSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Lease } from '../src/control-plane.ts';
+import { loadConfig } from '../src/controller-config.ts';
 import { createPiProcessLauncher } from '../src/pi-process.ts';
 import { confine } from '../src/sandbox.ts';
 import { BrokerJournal, PiWorkerBroker } from '../src/worker-broker.ts';
@@ -143,4 +144,69 @@ test('a throwing observer does not stop the worker, and events reach a working o
   const types: unknown[] = [];
   assert.equal((await run(record => types.push((record as { type: string }).type), 'b')).trusted, true);
   assert.ok(types.includes('agent_settled'));
+});
+
+test('a secret at the clip boundary is redacted before the line is cut', async t => {
+  const stateRoot = temp(t), redact = createRedactor(() => [FAKE_GATEWAY_KEY]);
+  for (const padding of [340, 372, 380, 386, 390, 395, 399, 400]) {
+    const out = renderEvent({ type: 'tool_execution_end', toolName: 'bash', result: `${'x'.repeat(padding)}${FAKE_GATEWAY_KEY}` }, redact)[0]!;
+    assert.ok(!out.includes('fake-gat') && !out.includes(FAKE_GATEWAY_KEY), `prefix leaked at ${padding}: ${out.slice(-30)}`);
+  }
+  const sink = createViewSink({ stateRoot, taskId: 'edge', redact });
+  sink.event({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: `${'y'.repeat(392)}${FAKE_GITHUB}` }] } });
+  sink.line(`${'z'.repeat(385)}${FAKE_GATEWAY_KEY}`); await sink.end();
+  const text = readFileSync(viewPath(stateRoot, 'edge'), 'utf8');
+  assert.ok(!/fake-gat|ghp_FAKE/.test(text));
+});
+
+test('a secret split across two text parts is redacted', () => {
+  const redact = createRedactor(() => [FAKE_GATEWAY_KEY]);
+  const out = renderEvent({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: FAKE_GATEWAY_KEY.slice(0, 10) }, { type: 'text', text: FAKE_GATEWAY_KEY.slice(10) }] } }, redact)[0]!;
+  assert.ok(!out.includes('fake-gatew'));
+});
+
+test('redaction covers quoted keys, URL credentials, PEM, AWS keys and encoded forms of known secrets', () => {
+  const redact = createRedactor(() => [FAKE_GATEWAY_KEY]);
+  const cases: [string, string][] = [
+    ['{"api_key":"abcdefghijkl123456"}', 'abcdefghijkl123456'], ['{"Authorization": "Bearer abcdefghijkl123456"}', 'abcdefghijkl123456'],
+    ['password: hunter2hunter2', 'hunter2hunter2'], ['curl -u alice:s3cretpw https://x', 's3cretpw'], ['git clone https://bob:s3cretpw@example.invalid/r.git', 's3cretpw'],
+    ['-----BEGIN PRIVATE KEY-----\nMIIFAKEFAKEFAKE\n-----END PRIVATE KEY-----', 'MIIFAKEFAKEFAKE'], ['AKIAABCDEFGHIJKLMNOP', 'AKIAABCDEFGHIJKLMNOP'],
+    [Buffer.from(FAKE_GATEWAY_KEY).toString('base64'), Buffer.from(FAKE_GATEWAY_KEY).toString('base64')], [Buffer.from(FAKE_GATEWAY_KEY).toString('hex'), Buffer.from(FAKE_GATEWAY_KEY).toString('hex')],
+    [[...FAKE_GATEWAY_KEY].reverse().join(''), [...FAKE_GATEWAY_KEY].reverse().join('')],
+  ];
+  for (const [input, secret] of cases) assert.ok(!redact(input).includes(secret), `leaked: ${input.slice(0, 30)}`);
+});
+
+test('only the newest 50 logs are kept', async t => {
+  const stateRoot = temp(t); mkdirSync(viewDirectory(stateRoot), { recursive: true });
+  for (let i = 0; i < 60; i++) { const path = join(viewDirectory(stateRoot), `old-${i}.log`); writeFileSync(path, 'x'); utimesSync(path, new Date(1_000_000 + i * 1000), new Date(1_000_000 + i * 1000)); }
+  const sink = createViewSink({ stateRoot, taskId: 'fresh', redact: x => x }); sink.line('hi'); await sink.end(); await sleep(200);
+  const files = readdirSync(viewDirectory(stateRoot));
+  assert.ok(files.length <= 51 && files.includes('fresh.log') && !files.includes('old-0.log') && files.includes('old-59.log'), `${files.length}`);
+});
+
+test('a new sink removes the old attempt file at once, so a viewer cannot read a stale end marker', async t => {
+  const stateRoot = temp(t); const old = createViewSink({ stateRoot, taskId: 'stale', redact: x => x }); old.line('a'); await old.end();
+  createViewSink({ stateRoot, taskId: 'stale', redact: x => x });
+  assert.ok(!existsSync(viewPath(stateRoot, 'stale')));
+});
+
+test('the viewer stops when the controller goes quiet and restarts when the file is replaced', async t => {
+  const stateRoot = temp(t); mkdirSync(viewDirectory(stateRoot), { recursive: true });
+  const path = viewPath(stateRoot, 'quiet'); writeFileSync(path, 'first\n');
+  assert.equal(await followView(stateRoot, 'quiet', () => {}, { pollMs: 10, idleMs: 100 }), false);
+  const seen: string[] = []; writeFileSync(path, 'a long first attempt line\n');
+  const done = followView(stateRoot, 'quiet', text => seen.push(text), { pollMs: 10, idleMs: 5000 });
+  await sleep(60); writeFileSync(path, `new\n${END_MARKER}\n`);
+  assert.equal(await done, true); assert.ok(seen.join('').includes('new'));
+});
+
+test('viewCommand is refused when the config path has spaces or shell characters', t => {
+  const dir = temp(t); const base = { stateRoot: '/s', piCommand: ['pi'], readOnly: [], path: '/bin', author: { name: 'a', email: 'a@b' }, gatewayUrl: 'http://x', gatewayKeyEnv: 'K', maxWorkers: 1, maxRuntimeMinutes: 1,
+    projects: { p: { repository: '/r', baseBranch: 'main', checks: [{ name: 'c', command: ['true'] }] } }, models: { m: { id: 'm', name: 'm', contextWindow: 1, maxTokens: 1, costPerMillion: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, maxRequests: 1, maxOutputTokens: 1, maxOutputTokensPerRequest: 1 } },
+    viewCommand: ['hc', 'run', '--bg', 'hc-pi view {task}'] };
+  const good = join(dir, 'ok.json'), bad = join(dir, 'a b;c.json');
+  writeFileSync(good, JSON.stringify(base)); writeFileSync(bad, JSON.stringify(base));
+  assert.ok(loadConfig(good).viewCommand);
+  assert.throws(() => loadConfig(bad), /viewCommand/);
 });

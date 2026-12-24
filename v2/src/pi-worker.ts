@@ -33,6 +33,8 @@ export type PiWorkerOptions = {
   verify: WorkerVerifier;
   /** Optional read-only observer of the worker's events. It is called with the lease and must not throw or wait. */
   observe?(lease: Lease): PiRpcEvent | undefined;
+  /** Receives the per-lease token so the view can redact it. */
+  onLocalToken?(lease: Lease, token: string): void;
   leaseTtlMs?: number;
   heartbeatEveryMs?: number;
   maxRuntimeMs?: number;
@@ -67,6 +69,7 @@ export async function createPiWorkerBroker(options: PiWorkerOptions): Promise<Pi
         reserveOutput: (taskId, fence, tokens) => options.budget.reserve(taskId, fence, tokens),
       }),
       modelMetadata: [model],
+      onLocalToken: options.onLocalToken,
       workerEnv: options.workerEnv,
       createProcessLauncher: (env, access) => createPiProcessLauncher({
         executable, executableArgs: [...prefix, ...PI_ARGS, '--provider', 'hc-lease-proxy', '--model', model.id], onEvent: observer,

@@ -63,7 +63,8 @@ export async function startController(config: ControllerConfig, secrets: { gatew
   const checksRoot = join(config.stateRoot, 'checks');
   mkdirSync(checksRoot, { recursive: true, mode: 0o700 });
   const env = { PATH: config.path, LANG: 'C.UTF-8' };
-  const redact = createRedactor(() => [secrets.gatewayKey(), ...(secrets.redact?.() ?? [])]);
+  const leaseTokens = new Map<string, string[]>();
+  const redact = createRedactor(() => [secrets.gatewayKey(), ...(secrets.redact?.() ?? []), ...[...leaseTokens.values()].flat()]);
   const views = new Map<string, ViewSink>();
   const viewOf = (taskId: string) => views.get(taskId);
   const jobOf = (lease: Lease) => jobs.job(lease.taskId), projectOf = (lease: Lease) => config.projects[jobOf(lease).project]!;
@@ -79,7 +80,7 @@ export async function startController(config: ControllerConfig, secrets: { gatew
     },
     onVerified: (lease, result) => {
       const view = viewOf(lease.taskId);
-      if (!result.pullRequest) for (const check of result.checks) view?.line(`check ${check.name}: ${check.passed ? 'passed' : `FAILED${check.reason ? ` (${check.reason})` : ''}`}${check.passed ? '' : ` ${check.output.slice(-300)}`}`);
+      if (!result.pullRequest) for (const check of result.checks) view?.line(`check ${check.name}: ${check.passed ? 'passed' : `FAILED${check.reason ? ` (${check.reason})` : ''}`}${check.passed ? '' : ` ${redact(check.output).slice(-300)}`}`);
       else view?.line(`pull request ${result.pullRequest}`);
       jobs.verified(lease.taskId, result.candidate, result.pullRequest);
       const failed = result.checks.find(check => !check.passed);
@@ -93,6 +94,7 @@ export async function startController(config: ControllerConfig, secrets: { gatew
     route: lease => { const { maxRequests, maxOutputTokens, maxOutputTokensPerRequest, ...model } = config.models[jobOf(lease).model]!; return { model, maxRequests, maxOutputTokens, maxOutputTokensPerRequest }; },
     source: lease => ({ repository: projectOf(lease).repository, revision: jobOf(lease).baseRevision! }),
     observe: lease => viewOf(lease.taskId)?.event,
+    onLocalToken: (lease, token) => { leaseTokens.set(lease.taskId, [token]); },
     verify: async (lease, attemptPath) => {
       try { return await verify(lease, attemptPath); }
       catch (error) {
@@ -143,7 +145,7 @@ export async function startController(config: ControllerConfig, secrets: { gatew
       if (/^model request failed: 40[123]\b/.test(message)) { jobs.set('paused', '1'); log('paused: the gateway refused access or credit; fix it, then run "hc-pi resume"'); }
     } finally {
       clearInterval(keepAlive);
-      const view = views.get(lease.taskId); views.delete(lease.taskId);
+      const view = views.get(lease.taskId); views.delete(lease.taskId); leaseTokens.delete(lease.taskId);
       void view?.end();
     }
   };

@@ -25,6 +25,8 @@ export type LeasePiLauncherOptions<TClient = unknown> = {
   /** Explicit, allowlisted environment values. Never derived from process.env implicitly. */
   workerEnv: NodeJS.ProcessEnv;
   /** Factory creates the existing pinned Pi RPC process launcher with this exact env. */
+  /** Told the per-lease token so a read-only view can hide it. It must not throw or wait. */
+  onLocalToken?(lease: PiLeaseIdentity, token: string): void;
   createProcessLauncher(env: NodeJS.ProcessEnv, access: { proxyBaseUrl: string; agentDirectory: string }): PiProcessLauncher<TClient>;
 };
 
@@ -56,6 +58,7 @@ export function createLeasePiProcessLauncher<TClient>(options: LeasePiLauncherOp
     const proxy = await startLeaseScopedGatewayProxy({ ...gatewayPolicy, taskId: input.lease.taskId, leaseFence: input.lease.fence });
     let config: Awaited<ReturnType<typeof createPiProxyAgentDirectory>> | undefined;
     try {
+      try { options.onLocalToken?.(input.lease, proxy.localToken); } catch { /* observers cannot affect the worker */ }
       config = await createPiProxyAgentDirectory({
         workerStateDirectory: options.privateStateDirectory(input.lease),
         proxyBaseUrl: proxy.baseUrl,
