@@ -195,8 +195,8 @@ test('CI evidence needs every named check to succeed on the exact commit', async
 
 test('the verify step publishes only a commit whose sandboxed checks passed', { skip: sandboxAvailable() || process.env.HC_REQUIRE_SANDBOX === '1' ? false : 'no enforceable sandbox on this host' }, async t => {
   const f = await fixture(t), stateRoot = join(f.root, 'state'); mkdirSync(stateRoot);
-  const verify = createPublishingVerifier({ ...f.options, evidence: f.evidence, controller: f.evidence.registerVerifier('controller', 'controller'), tester: f.evidence.registerVerifier('tester', 'tester'), target: () => f.target,
-    checks: [{ name: 'value', command: [process.execPath, '-e', "process.exit(require('fs').readFileSync('value.txt','utf8')==='after'?0:1)"] }], stateRoot, env: { PATH: '/usr/bin:/bin' }, readOnly: [process.execPath] });
+  const verify = createPublishingVerifier({ ...f.options, github: () => f.github, evidence: f.evidence, controller: f.evidence.registerVerifier('controller', 'controller'), tester: f.evidence.registerVerifier('tester', 'tester'), target: () => f.target,
+    checks: () => [{ name: 'value', command: [process.execPath, '-e', "process.exit(require('fs').readFileSync('value.txt','utf8')==='after'?0:1)"] }], stateRoot, env: { PATH: '/usr/bin:/bin' }, readOnly: [process.execPath] });
   const attempt = async (name: string, content: string) => {
     const path = join(f.root, name); mkdirSync(path); const checkout = checkoutPath(path); await prepareWorkspace(f.local, f.base, checkout); writeFileSync(join(checkout, 'value.txt'), content);
     execFileSync('git', ['-C', checkout, '-c', 'user.name=w', '-c', 'user.email=w@example.invalid', 'commit', '-qam', 'work']); return path;

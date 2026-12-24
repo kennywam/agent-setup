@@ -28,7 +28,7 @@ export type LeasePiLauncherOptions<TClient = unknown> = {
   createProcessLauncher(env: NodeJS.ProcessEnv, access: { proxyBaseUrl: string; agentDirectory: string }): PiProcessLauncher<TClient>;
 };
 
-const safeEnvironmentNames = new Set(['PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'TERM', 'CI']);
+const safeEnvironmentNames = new Set(['PATH', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'LANG', 'LC_ALL', 'TMPDIR', 'TMP', 'TEMP', 'TERM', 'CI']);
 
 function sanitizeWorkerEnvironment(environment: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const result: NodeJS.ProcessEnv = {};

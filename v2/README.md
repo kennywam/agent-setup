@@ -155,6 +155,17 @@ The lease ceiling here is measured in requested output tokens and request count 
 - Merging needs an active GitHub ruleset on the base branch with required status checks, "require branches to be up to date" on, and no bypass for the token. Classic branch protection is not enough, because its settings are not readable without admin access. Without such a ruleset, merge by hand.
 - If the controller dies between the push and the end of the task, the next attempt starts from the old base, so its push is rejected and the task needs a person. Nothing is overwritten.
 
+### Running it: `hc-pi`
+
+`bin/hc-pi.ts` is the operator's command. `hc-pi serve` runs the controller; `submit`, `status`, `show`, `cancel`, `pause` and `resume` work from any other terminal on the same machine. Run it without arguments for usage.
+
+- One controller per state directory. The operating system releases its lock if it dies.
+- On start it kills workers left by an earlier controller and confirms they are gone before their tasks are retried.
+- Stopping it (Ctrl-C or SIGTERM) ends its workers; their tasks are retried on the next start.
+- The config file (see `src/controller-config.ts`) names the environment variables that hold the gateway key and GitHub token. It never contains the values.
+- `repository` in a project must be a clone that only the controller uses.
+- It opens pull requests but never merges.
+
 Only one broker process may open a `BrokerJournal`: opening it marks unfinished sessions as unconfirmed.
 
 `test/pi-worker.test.ts` runs a real Pi against a scripted local gateway, so it uses no inference. CI has no Pi install and skips it. Run it with `HC_TEST_PI_CLI=<pi>/dist/cli.js HC_TEST_PI_ROOT=<install root> npm test`.
