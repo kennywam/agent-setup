@@ -89,3 +89,9 @@ Once approved, let Codex work continuously through bounded implementation batche
 ### External-operation adapter boundary
 
 `v2/src/external-operation-runner.ts` coordinates the durable operation ledger with an injected remote adapter. It commits `in_flight` before dispatch, passes the stable logical key and request hash, checks that the in-memory payload matches that hash, and never persists the payload. Ambiguous results stay unresolved. Retries happen only after the remote adapter returns authoritative proof that a prior request cannot still complete. Adapter modes require remote idempotency, conditional revision enforcement, or authoritative lookup. No exactly-once guarantee is claimed. This batch uses only a synthetic remote in tests and sends no GitHub writes.
+
+### Revision-bound evidence boundary
+
+`v2/src/evidence-store.ts` provides a durable local evidence ledger. Evidence records contain task, repository, immutable Git revision, attempt, lease fence, authenticated verifier identity, outcome, dependencies and current/invalidation state. The store is constructed with a controller-backed `LeaseFenceAuthority`, so stale or unknown fences cannot create evidence. Verifier credentials are random bearer tokens stored only as SHA-256 hashes and scoped to worker claims, tests, reviews, CI, authorization or controller revision updates. Worker records can only be `claimed`, never trusted verification. Merge authorization requires passed review and CI evidence for the exact current revision. A revision update invalidates old evidence and its dependent approvals transitively.
+
+`assertMergeAuthorized` is a deterministic local evidence check. It does not atomically merge a remote ref. The eventual GitHub adapter still needs conditional merge / merge-queue enforcement against the expected candidate and current base. Verifier provisioning, fence-authority integration and the remote merge gate remain reviewable security boundaries.
