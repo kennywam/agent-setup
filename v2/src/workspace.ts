@@ -37,3 +37,9 @@ export async function collectCandidate(directory: string, trustedRepository: str
   await git(['-C', trustedRepository, 'merge-base', '--is-ancestor', baseRevision, candidate]);
   return candidate;
 }
+
+/** Every path touched by any commit after `from`, so a change that a later commit reverts still counts. */
+export async function changedPaths(repository: string, from: string, to: string): Promise<string[]> {
+  const output = await git(['-C', repository, 'log', '-m', '--format=', '--name-only', '--no-renames', '-z', `${revision(from)}..${revision(to)}`, '--']);
+  return output.split(/[\0\n]/).filter(Boolean);
+}
