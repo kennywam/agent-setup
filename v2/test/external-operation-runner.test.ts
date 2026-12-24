@@ -216,3 +216,24 @@ test("stale lease after ambiguous network outcome leaves durable intent unresolv
     "in_flight",
   );
 });
+
+test("a different unresolved operation on the same target is reconciled under its own identity", async (t) => {
+  const f = fixture(t);
+  const older = { ...identity, logicalActionId: "older-publish" };
+  f.control.prepareExternalOperation(f.lease, older, "b".repeat(64));
+  f.control.markExternalOperationInFlight(f.lease, older);
+  const seen: string[] = [];
+  let sends = 0;
+  const remote = adapter(
+    async () => { sends++; return applied; },
+    async (input) => { seen.push(input.identity.logicalActionId); return applied; },
+  );
+  const runner = new ExternalOperationRunner(f.control, remote, "reconciler-a");
+  const input = { lease: f.lease, identity, payload: f.payload, requestHash: f.requestHash };
+  assert.equal((await runner.execute(input)).state, "reconciled");
+  assert.deepEqual(seen, ["older-publish"]);
+  assert.equal(sends, 0);
+  assert.equal(f.control.externalOperation("task-1", older)?.state, "succeeded");
+  assert.equal((await runner.execute(input)).state, "succeeded");
+  assert.equal(sends, 1);
+});

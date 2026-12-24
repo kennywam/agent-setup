@@ -151,16 +151,20 @@ export class ExternalOperationRunner {
     if (prepared.decision === "terminal")
       return { state: "terminal", operation: prepared.operation };
     if (prepared.decision === "reconcile") {
+      // The unresolved operation can be a different one that targets the same resource.
+      const { taskId, repositoryId, targetResource, operationType, logicalActionId } =
+        prepared.operation;
+      const identity = { repositoryId, targetResource, operationType, logicalActionId };
       const observed = await this.remote.reconcile({
         logicalKey: prepared.operation.logicalKey,
         requestHash: prepared.operation.requestHash,
-        identity: input.identity,
+        identity,
       });
-      const operation = this.resolve(
-        input.lease.taskId,
-        input.identity,
-        observed,
-      );
+      const operation = this.resolve(taskId, identity, observed);
+      const requested =
+        this.control.externalOperation(input.lease.taskId, input.identity)
+          ?.logicalKey === operation.logicalKey;
+      if (!requested) return { state: "reconciled", operation };
       if (observed.kind === "applied")
         return {
           state: "succeeded",
