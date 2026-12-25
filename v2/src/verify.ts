@@ -29,6 +29,12 @@ const OUTPUT_LIMIT = 64 * 1024;
  */
 export async function runChecks(options: CheckOptions): Promise<{ passed: boolean; results: CheckResult[] }> {
   if (!options.checks.length) throw new Error('at least one check is required');
+  const names = new Set<string>();
+  for (const check of options.checks) {
+    if (!check.name.trim()) throw new Error('every check needs a name');
+    if (names.has(check.name)) throw new Error(`duplicate check name: ${check.name}`);
+    names.add(check.name);
+  }
   const results: CheckResult[] = [];
   for (const check of options.checks) results.push(await runCheck(check, options));
   return { passed: results.every(result => result.passed), results };

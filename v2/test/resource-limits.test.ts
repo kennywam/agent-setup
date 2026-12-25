@@ -65,6 +65,14 @@ test('invalid limits are refused', () => {
   for (const value of [0, -1, 1.5, Number.NaN, Infinity]) assert.throws(() => validLimits({ ...base, memoryMb: value }), /invalid resource limit/);
 });
 
+test('checks are refused before running when names are empty or duplicated', async () => {
+  const options = { repository: '', revision: '', stateRoot: '', env: {}, readOnly: [] };
+  const check = (name: string): Check => ({ name, command: [node, '-e', ''] });
+  await assert.rejects(runChecks({ ...options, checks: [check('')] }), /needs a name/);
+  await assert.rejects(runChecks({ ...options, checks: [check('   ')] }), /needs a name/);
+  await assert.rejects(runChecks({ ...options, checks: [check('same'), check('same')] }), /duplicate check name/);
+});
+
 test('checks run the exact candidate without network and cannot affect the host', { skip }, async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'hc-verify-')));
   const server = createServer(socket => socket.destroy());
